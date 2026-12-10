@@ -20,11 +20,20 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
   export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 else
   need_brew=()
-  command -v meson >/dev/null || need_brew+=(meson)
   command -v autoconf >/dev/null || need_brew+=(autoconf)
   brew list libtool >/dev/null 2>&1 || need_brew+=(libtool)
   [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ] || need_brew+=(bison)
-  [ ${#need_brew[@]} -eq 0 ] || brew install "${need_brew[@]}"
+  if [ ${#need_brew[@]} -gt 0 ]; then
+    brew install "${need_brew[@]}"
+  fi
+  if ! command -v meson >/dev/null; then
+    MESON_VENV="$ROOT/toolchains/host-tools/meson-venv"
+    if [ ! -x "$MESON_VENV/bin/meson" ]; then
+      python3 -m venv "$MESON_VENV"
+      "$MESON_VENV/bin/pip" install -q meson==1.9.1
+    fi
+    export PATH="$MESON_VENV/bin:$PATH"
+  fi
   export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm@20)/bin:$PATH"
   if ! command -v 7zz >/dev/null; then
     SEVENZ_DIR="$ROOT/toolchains/host-tools/7zip-26.06"

@@ -193,7 +193,15 @@ jobs:
       - name: Build the 32-bit (i386) Windows DLLs
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          command -v meson >/dev/null || brew install meson || true
+          if ! command -v meson >/dev/null; then
+            if [ "$(uname -m)" = x86_64 ]; then
+              python3 -m venv toolchains/host-tools/meson-venv
+              toolchains/host-tools/meson-venv/bin/pip install -q meson==1.9.1
+              export PATH="$PWD/toolchains/host-tools/meson-venv/bin:$PATH"
+            else
+              brew install meson || true
+            fi
+          fi
           command -v ninja >/dev/null || brew install ninja || true
           [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ] || brew install bison || true
           export PATH="$(brew --prefix bison)/bin:$PATH"

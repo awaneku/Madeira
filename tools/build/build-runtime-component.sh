@@ -13,24 +13,38 @@ case "${1:-}" in
   *) echo "Unknown runtime component: ${1:-}" >&2; exit 2 ;;
 esac
 if [ "$(uname -m)" != x86_64 ]; then
-  [ ${#deps[@]} -eq 0 ] || brew install "${deps[@]}"
+  if [ ${#deps[@]} -gt 0 ]; then
+    brew install "${deps[@]}"
+  fi
 else
   # On Intel macOS runners, preinstalled tools (cmake, ninja, pkg-config, flex,
-  # llvm@20) are used directly; only install missing bottled packages, and fetch
+  # llvm@20) are used directly; only install missing bottled packages, install
+  # pure-Python meson in a venv (avoiding unbottled python@3.15), and fetch
   # universal glslangValidator directly instead of building unbottled LLVM/SPIR-V
   # formulas from source.
   need_brew=()
+  need_meson=0
   need_glslang=0
-  for dep in "${deps[@]}"; do
+  for dep in ${deps[@]+"${deps[@]}"}; do
     case "$dep" in
-      meson) command -v meson >/dev/null || need_brew+=(meson) ;;
+      meson) command -v meson >/dev/null || need_meson=1 ;;
       bison) [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ] || need_brew+=(bison) ;;
       glslang) command -v glslangValidator >/dev/null || need_glslang=1 ;;
       cmake|ninja|pkg-config|flex|llvm@21|spirv-tools) ;;
       *) need_brew+=("$dep") ;;
     esac
   done
-  [ ${#need_brew[@]} -eq 0 ] || brew install "${need_brew[@]}"
+  if [ ${#need_brew[@]} -gt 0 ]; then
+    brew install "${need_brew[@]}"
+  fi
+  if [ "$need_meson" = 1 ]; then
+    MESON_VENV="$ROOT/toolchains/host-tools/meson-venv"
+    if [ ! -x "$MESON_VENV/bin/meson" ]; then
+      python3 -m venv "$MESON_VENV"
+      "$MESON_VENV/bin/pip" install -q meson==1.9.1
+    fi
+    export PATH="$MESON_VENV/bin:$PATH"
+  fi
   if [ "$need_glslang" = 1 ]; then
     GLSLANG_DIR="$ROOT/toolchains/host-tools/glslang-16.7.0"
     GLSLANG_URL="https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip"

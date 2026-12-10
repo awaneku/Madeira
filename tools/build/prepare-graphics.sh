@@ -58,7 +58,7 @@ case "${1:-}" in
     python_tools
     COMPONENT=kosmickrisp
     mesa 26.2.4 bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9
-    if [[ "$(uname -m)" != x86_64 ]] || brew --prefix llvm@21 >/dev/null 2>&1; then
+    if [[ "$(uname -m)" != x86_64 ]] || [ -x "$(brew --prefix llvm@21 2>/dev/null)/bin/llvm-config" ]; then
         LLVM="$(brew --prefix llvm@21)"
         TRANSLATOR="$C/SPIRV-LLVM-Translator-29758b55816c14abb3e4142d42aca7a95bf46710"
         checkout "$TRANSLATOR" https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git 29758b55816c14abb3e4142d42aca7a95bf46710
@@ -78,6 +78,7 @@ case "${1:-}" in
                 -DCMAKE_INSTALL_NAME_DIR="$C/spirv-tools-install/lib" \
                 -DCMAKE_INSTALL_RPATH="$C/spirv-tools-install/lib" \
                 -DBUILD_SHARED_LIBS=ON \
+                -DPython3_EXECUTABLE="$(command -v python3)" \
                 -DSPIRV-Headers_SOURCE_DIR="$SH_SRC" \
                 -DSPIRV_SKIP_TESTS=ON \
                 -DSPIRV_SKIP_EXECUTABLES=ON \
