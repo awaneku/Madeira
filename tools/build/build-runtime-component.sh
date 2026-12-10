@@ -12,7 +12,46 @@ case "${1:-}" in
   vulkan-pe) deps=(meson ninja glslang) ;;
   *) echo "Unknown runtime component: ${1:-}" >&2; exit 2 ;;
 esac
-[ ${#deps[@]} -eq 0 ] || brew install "${deps[@]}"
+if [ "$(uname -m)" != x86_64 ]; then
+  [ ${#deps[@]} -eq 0 ] || brew install "${deps[@]}"
+else
+  # On Intel macOS runners, preinstalled tools (cmake, ninja, pkg-config, flex,
+  # llvm@20) are used directly; only install missing bottled packages, and fetch
+  # universal glslangValidator directly instead of building unbottled LLVM/SPIR-V
+  # formulas from source.
+  need_brew=()
+  need_glslang=0
+  for dep in "${deps[@]}"; do
+    case "$dep" in
+      meson) command -v meson >/dev/null || need_brew+=(meson) ;;
+      bison) [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ] || need_brew+=(bison) ;;
+      glslang) command -v glslangValidator >/dev/null || need_glslang=1 ;;
+      cmake|ninja|pkg-config|flex|llvm@21|spirv-tools) ;;
+      *) need_brew+=("$dep") ;;
+    esac
+  done
+  [ ${#need_brew[@]} -eq 0 ] || brew install "${need_brew[@]}"
+  if [ "$need_glslang" = 1 ]; then
+    GLSLANG_DIR="$ROOT/toolchains/host-tools/glslang-16.7.0"
+    GLSLANG_URL="https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip"
+    GLSLANG_SHA256="3836a71b3061ae97774564322bf02076d09aa1442cfad8ca304e50c31380ecfd"
+    GLSLANG_BIN="$(find "$GLSLANG_DIR" -type f -name glslangValidator 2>/dev/null | head -n1 || true)"
+    if [ -z "$GLSLANG_BIN" ]; then
+      mkdir -p "$ROOT/toolchains/host-tools" "$GLSLANG_DIR"
+      GLSLANG_ZIP="$ROOT/toolchains/host-tools/glslang-16.7.0-macos-universal-release.zip"
+      curl -fL --retry 3 "$GLSLANG_URL" -o "$GLSLANG_ZIP.part"
+      mv "$GLSLANG_ZIP.part" "$GLSLANG_ZIP"
+      [ "$(shasum -a 256 "$GLSLANG_ZIP" | cut -d' ' -f1)" = "$GLSLANG_SHA256" ] || {
+        echo "glslang archive checksum mismatch" >&2; exit 1
+      }
+      unzip -oq "$GLSLANG_ZIP" -d "$GLSLANG_DIR"
+      GLSLANG_BIN="$(find "$GLSLANG_DIR" -type f -name glslangValidator | head -n1)"
+      [ -n "$GLSLANG_BIN" ] || { echo "glslangValidator missing from archive" >&2; exit 1; }
+    fi
+    chmod +x "$GLSLANG_BIN"
+    export PATH="$(dirname "$GLSLANG_BIN"):$PATH"
+  fi
+fi
 if brew --prefix bison >/dev/null 2>&1; then
     export PATH="$(brew --prefix bison)/bin:$PATH"
 fi

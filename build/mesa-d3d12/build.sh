@@ -53,7 +53,13 @@ for tool in curl git ninja patch python3 shasum tar; do
     command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 # macOS /usr/bin/bison is 2.3; Mesa's GLSL preprocessor grammar needs bison 3.
-BISON_DIR="${BISON_DIR:-/opt/homebrew/opt/bison/bin}"
+if [ -z "${BISON_DIR:-}" ]; then
+    if command -v brew >/dev/null 2>&1 && brew --prefix bison >/dev/null 2>&1; then
+        BISON_DIR="$(brew --prefix bison)/bin"
+    else
+        BISON_DIR="/opt/homebrew/opt/bison/bin"
+    fi
+fi
 case "$("$BISON_DIR/bison" --version 2>/dev/null | head -1)" in
     *" 3."*) ;;
     *) die "bison 3 not found in $BISON_DIR (brew install bison, or set BISON_DIR)" ;;

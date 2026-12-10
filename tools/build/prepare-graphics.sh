@@ -58,14 +58,42 @@ case "${1:-}" in
     python_tools
     COMPONENT=kosmickrisp
     mesa 26.2.4 bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9
-    LLVM="$(brew --prefix llvm@21)"
-    TRANSLATOR="$C/SPIRV-LLVM-Translator-29758b55816c14abb3e4142d42aca7a95bf46710"
-    checkout "$TRANSLATOR" https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git 29758b55816c14abb3e4142d42aca7a95bf46710
+    if [[ "$(uname -m)" != x86_64 ]] || brew --prefix llvm@21 >/dev/null 2>&1; then
+        LLVM="$(brew --prefix llvm@21)"
+        TRANSLATOR="$C/SPIRV-LLVM-Translator-29758b55816c14abb3e4142d42aca7a95bf46710"
+        checkout "$TRANSLATOR" https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git 29758b55816c14abb3e4142d42aca7a95bf46710
+        SPIRV_PC_DIR="$(brew --prefix spirv-tools)/lib/pkgconfig"
+    else
+        LLVM="$(brew --prefix llvm@20)"
+        TRANSLATOR="$C/SPIRV-LLVM-Translator-1690fb6bb1b2bf139f193ae44b72edbd64a8476e"
+        checkout "$TRANSLATOR" https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git 1690fb6bb1b2bf139f193ae44b72edbd64a8476e
+        ST_SRC="$C/SPIRV-Tools-340b4c41f92610d914abbf3754ba2354856a580f"
+        SH_SRC="$C/SPIRV-Headers-fb1379425b16e58dcbdda7be0f8604a7f5cdce78"
+        checkout "$ST_SRC" https://github.com/KhronosGroup/SPIRV-Tools.git 340b4c41f92610d914abbf3754ba2354856a580f
+        checkout "$SH_SRC" https://github.com/KhronosGroup/SPIRV-Headers.git fb1379425b16e58dcbdda7be0f8604a7f5cdce78
+        if [ ! -f "$C/spirv-tools-install/lib/pkgconfig/SPIRV-Tools.pc" ]; then
+            cmake -S "$ST_SRC" -B "$C/spirv-tools-build" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$C/spirv-tools-install" \
+                -DCMAKE_INSTALL_NAME_DIR="$C/spirv-tools-install/lib" \
+                -DCMAKE_INSTALL_RPATH="$C/spirv-tools-install/lib" \
+                -DBUILD_SHARED_LIBS=ON \
+                -DSPIRV-Headers_SOURCE_DIR="$SH_SRC" \
+                -DSPIRV_SKIP_TESTS=ON \
+                -DSPIRV_SKIP_EXECUTABLES=ON \
+                -DSPIRV_TOOLS_BUILD_STATIC=OFF
+            cmake --build "$C/spirv-tools-build" --parallel "$JOBS"
+            cmake --install "$C/spirv-tools-build"
+        fi
+        SPIRV_PC_DIR="$C/spirv-tools-install/lib/pkgconfig"
+    fi
     export KK_LLVM_CONFIG="$LLVM/bin/llvm-config"
-    export KK_HOST_PKG_CONFIG_PATH="$C/translator-install/lib/pkgconfig:$(brew --prefix spirv-tools)/lib/pkgconfig"
+    export KK_HOST_PKG_CONFIG_PATH="$C/translator-install/lib/pkgconfig:$SPIRV_PC_DIR"
     if [ ! -f "$C/translator-install/lib/pkgconfig/LLVMSPIRVLib.pc" ]; then
         cmake -S "$TRANSLATOR" -B "$C/translator-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$C/translator-install" \
+            -DCMAKE_INSTALL_NAME_DIR="$C/translator-install/lib" \
+            -DCMAKE_INSTALL_RPATH="$C/translator-install/lib" \
             -DLLVM_DIR="$LLVM/lib/cmake/llvm" -DBUILD_SHARED_LIBS=ON \
             -DLLVM_SPIRV_INCLUDE_TESTS=OFF
         cmake --build "$C/translator-build" --parallel "$JOBS"
