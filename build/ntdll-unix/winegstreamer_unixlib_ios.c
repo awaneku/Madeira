@@ -301,6 +301,8 @@ struct wma_candidate
 
 static const GUID madeira_MFMediaType_Audio =
     { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID madeira_MFMediaType_Video =
+    { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 
 /* {0000XXXX-0000-0010-8000-00AA00389B71}: the MEDIASUBTYPE / KSDATAFORMAT
  * family whose Data1 IS the wave format tag.  Used to read the real tag out of
@@ -319,6 +321,8 @@ static BOOL madeira_subtype_tag( const GUID *guid, UINT *tag )
 }
 
 #define MADEIRA_WG_TRANSFORM_MAGIC 0x574d4144  /* 'WMAD' */
+#define MADEIRA_WG_VPROC_MAGIC     0x57475650  /* 'WGVP' */
+#define MADEIRA_WG_RESAMP_MAGIC    0x57475253  /* 'WGRS' */
 
 struct wma_transform
 {
@@ -549,6 +553,12 @@ static pthread_once_t wma_av_log_once = PTHREAD_ONCE_INIT;
 static void wma_install_av_log(void)
 {
     av_log_set_callback( wma_av_log );
+}
+
+static UINT32 transform_magic( wg_transform_t handle )
+{
+    const UINT32 *p = (const UINT32 *)(UINT_PTR)handle;
+    return p ? *p : 0;
 }
 
 static struct wma_transform *get_transform( wg_transform_t handle )
@@ -1605,12 +1615,1286 @@ static void report_failures( struct wma_transform *transform )
 }
 
 /***********************************************************************
+ *           wg_transform: raw video processor & PCM resampler
+ *
+ * msvproc.dll (CLSID_VideoProcessorMFT), colorcnv.dll and resampledmo.dll all
+ * back onto wg_transform_create_mf().  Both 64-bit Media Foundation titles
+ * (e.g. Unity's WindowsVideoMedia requesting RGB32/ARGB32 from an NV12/I420
+ * source) and 32-bit wow64 callers use these entries.
+ */
+#define MADEIRA_FOURCC( a, b, c, d ) \
+    ((UINT32)(BYTE)(a) | ((UINT32)(BYTE)(b) << 8) | ((UINT32)(BYTE)(c) << 16) | ((UINT32)(BYTE)(d) << 24))
+
+enum vproc_pix
+{
+    VPROC_PIX_NONE = 0,
+    VPROC_PIX_NV12,
+    VPROC_PIX_I420,
+    VPROC_PIX_YV12,
+    VPROC_PIX_YUY2,
+    VPROC_PIX_UYVY,
+    VPROC_PIX_YVYU,
+    VPROC_PIX_AYUV,
+    VPROC_PIX_BGRx,
+    VPROC_PIX_BGRA,
+    VPROC_PIX_RGBA,
+    VPROC_PIX_BGR,
+};
+
+struct vproc_transform
+{
+    UINT32 magic;
+    pthread_mutex_t lock;
+
+    enum vproc_pix in_fmt, out_fmt;
+    UINT32 in_w, in_h, out_w, out_h;
+    BOOL in_bottom_up, out_bottom_up;
+    int bt709, full_range;
+
+    BYTE *out_format;
+    UINT32 out_format_size;
+
+    BYTE *in_buf;
+    size_t in_cap, in_size;
+    UINT32 in_stride;
+    INT64 pts;
+    UINT64 duration;
+    UINT32 flags;
+    BOOL has_frame;
+};
+
+struct vproc_planes
+{
+    UINT32 stride[3];
+    size_t offset[3];
+    size_t size;
+};
+
+struct pcm_resamp_transform
+{
+    UINT32 magic;
+    pthread_mutex_t lock;
+
+    enum AVSampleFormat in_sample_fmt, out_sample_fmt;
+    BOOL in_s24, out_s24;
+    UINT32 in_rate, out_rate;
+    UINT32 in_channels, out_channels;
+    UINT32 in_frame_size, out_frame_size;
+    AVChannelLayout in_layout, out_layout;
+    SwrContext *swr;
+
+    BYTE *out_format;
+    UINT32 out_format_size;
+
+    BYTE *in_buf;
+    size_t in_cap, in_len;
+    BYTE *s24_buf;
+    size_t s24_cap;
+    BYTE *pcm_buf;
+    size_t pcm_cap, pcm_pos, pcm_len;
+
+    INT64 pts;
+    BOOL have_pts;
+    BOOL discontinuity;
+};
+
+static const MFVIDEOFORMAT *video_format( const struct wg_media_type *type )
+{
+    if (!IsEqualGUID( &type->major, &madeira_MFMediaType_Video )) return NULL;
+    if (!type->u.video || type->format_size < sizeof(MFVIDEOFORMAT)) return NULL;
+    return type->u.video;
+}
+
+static enum vproc_pix vproc_pix_from_guid( const GUID *guid )
+{
+    static const GUID dmo_base =
+        { 0x00000000, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+    UINT tag;
+
+    if (!madeira_subtype_tag( guid, &tag ))
+    {
+        if (guid->Data2 != dmo_base.Data2 || guid->Data3 != dmo_base.Data3 ||
+            memcmp( guid->Data4, dmo_base.Data4, sizeof(dmo_base.Data4) ))
+            return VPROC_PIX_NONE;
+        tag = guid->Data1;
+    }
+
+    if (tag == MADEIRA_FOURCC( 'N', 'V', '1', '2' )) return VPROC_PIX_NV12;
+    if (tag == MADEIRA_FOURCC( 'I', '4', '2', '0' ) ||
+        tag == MADEIRA_FOURCC( 'I', 'Y', 'U', 'V' )) return VPROC_PIX_I420;
+    if (tag == MADEIRA_FOURCC( 'Y', 'V', '1', '2' )) return VPROC_PIX_YV12;
+    if (tag == MADEIRA_FOURCC( 'Y', 'U', 'Y', '2' )) return VPROC_PIX_YUY2;
+    if (tag == MADEIRA_FOURCC( 'U', 'Y', 'V', 'Y' )) return VPROC_PIX_UYVY;
+    if (tag == MADEIRA_FOURCC( 'Y', 'V', 'Y', 'U' )) return VPROC_PIX_YVYU;
+    if (tag == MADEIRA_FOURCC( 'A', 'Y', 'U', 'V' )) return VPROC_PIX_AYUV;
+    if (tag == 22) return VPROC_PIX_BGRx;   /* D3DFMT_X8R8G8B8 / MFVideoFormat_RGB32 */
+    if (tag == 21) return VPROC_PIX_BGRA;   /* D3DFMT_A8R8G8B8 / MFVideoFormat_ARGB32 */
+    if (tag == 32) return VPROC_PIX_RGBA;   /* D3DFMT_A8B8G8R8 / MFVideoFormat_ABGR32 */
+    if (tag == 20) return VPROC_PIX_BGR;    /* D3DFMT_R8G8B8   / MFVideoFormat_RGB24 */
+    return VPROC_PIX_NONE;
+}
+
+static const char *vproc_pix_name( enum vproc_pix fmt )
+{
+    switch (fmt)
+    {
+    case VPROC_PIX_NV12: return "nv12";
+    case VPROC_PIX_I420: return "i420";
+    case VPROC_PIX_YV12: return "yv12";
+    case VPROC_PIX_YUY2: return "yuy2";
+    case VPROC_PIX_UYVY: return "uyvy";
+    case VPROC_PIX_YVYU: return "yvyu";
+    case VPROC_PIX_AYUV: return "ayuv";
+    case VPROC_PIX_BGRx: return "rgb32";
+    case VPROC_PIX_BGRA: return "argb32";
+    case VPROC_PIX_RGBA: return "abgr32";
+    case VPROC_PIX_BGR:  return "rgb24";
+    default:             return "?";
+    }
+}
+
+static UINT32 vproc_min_row_bytes( enum vproc_pix fmt, UINT32 w )
+{
+    switch (fmt)
+    {
+    case VPROC_PIX_NV12: return (w + 1u) & ~1u;
+    case VPROC_PIX_I420:
+    case VPROC_PIX_YV12: return w;
+    case VPROC_PIX_YUY2:
+    case VPROC_PIX_UYVY:
+    case VPROC_PIX_YVYU: return ((w + 1u) & ~1u) * 2;
+    case VPROC_PIX_BGR:  return w * 3;
+    case VPROC_PIX_AYUV:
+    case VPROC_PIX_BGRx:
+    case VPROC_PIX_BGRA:
+    case VPROC_PIX_RGBA: return w * 4;
+    default:             return 0;
+    }
+}
+
+static BOOL vproc_calc_planes( enum vproc_pix fmt, UINT32 w, UINT32 h,
+                               UINT32 sample_stride, size_t hint_size, BOOL allow_align4,
+                               struct vproc_planes *p )
+{
+    UINT32 ch = (h + 1) / 2;
+    UINT32 min_row = vproc_min_row_bytes( fmt, w );
+
+    if (!w || !h || !min_row) return FALSE;
+    memset( p, 0, sizeof(*p) );
+
+    if (sample_stride)
+    {
+        if (sample_stride < min_row) return FALSE;
+        switch (fmt)
+        {
+        case VPROC_PIX_NV12:
+            p->stride[0] = p->stride[1] = sample_stride;
+            p->offset[1] = (size_t)p->stride[0] * h;
+            p->size = p->offset[1] + (size_t)p->stride[1] * ch;
+            return TRUE;
+        case VPROC_PIX_I420:
+        case VPROC_PIX_YV12:
+            p->stride[0] = sample_stride;
+            p->stride[1] = p->stride[2] = (sample_stride + 1) / 2;
+            p->offset[1] = (size_t)p->stride[0] * h;
+            p->offset[2] = p->offset[1] + (size_t)p->stride[1] * ch;
+            p->size = p->offset[2] + (size_t)p->stride[2] * ch;
+            return TRUE;
+        default:
+            p->stride[0] = sample_stride;
+            p->size = (size_t)p->stride[0] * h;
+            return TRUE;
+        }
+    }
+
+    switch (fmt)
+    {
+    case VPROC_PIX_NV12:
+    {
+        UINT32 s2 = (w + 1u) & ~1u;
+        UINT32 s4 = MAV_ALIGN4( w );
+        size_t sz4 = (size_t)s4 * h + (size_t)s4 * ch;
+        p->stride[0] = p->stride[1] = (allow_align4 && s4 != s2 && hint_size >= sz4) ? s4 : s2;
+        p->offset[1] = (size_t)p->stride[0] * h;
+        p->size = p->offset[1] + (size_t)p->stride[1] * ch;
+        return TRUE;
+    }
+    case VPROC_PIX_I420:
+    case VPROC_PIX_YV12:
+    {
+        UINT32 cw = (w + 1) / 2;
+        UINT32 s0_4 = MAV_ALIGN4( w ), s1_4 = MAV_ALIGN4( cw );
+        size_t sz4 = (size_t)s0_4 * h + 2 * (size_t)s1_4 * ch;
+        if (allow_align4 && (s0_4 != w || s1_4 != cw) && hint_size >= sz4)
+        {
+            p->stride[0] = s0_4;
+            p->stride[1] = p->stride[2] = s1_4;
+        }
+        else
+        {
+            p->stride[0] = ((w + 1u) & ~1u);
+            p->stride[1] = p->stride[2] = p->stride[0] / 2;
+        }
+        p->offset[1] = (size_t)p->stride[0] * h;
+        p->offset[2] = p->offset[1] + (size_t)p->stride[1] * ch;
+        p->size = p->offset[2] + (size_t)p->stride[2] * ch;
+        return TRUE;
+    }
+    case VPROC_PIX_YUY2:
+    case VPROC_PIX_UYVY:
+    case VPROC_PIX_YVYU:
+    {
+        UINT32 s2 = ((w + 1u) & ~1u) * 2;
+        UINT32 s4 = MAV_ALIGN4( s2 );
+        size_t sz4 = (size_t)s4 * h;
+        p->stride[0] = (allow_align4 && s4 != s2 && hint_size >= sz4) ? s4 : s2;
+        p->size = (size_t)p->stride[0] * h;
+        return TRUE;
+    }
+    case VPROC_PIX_BGR:
+    {
+        UINT32 s1 = w * 3;
+        UINT32 s4 = MAV_ALIGN4( s1 );
+        size_t sz4 = (size_t)s4 * h;
+        p->stride[0] = (hint_size && hint_size < sz4) ? s1 : s4;
+        p->size = (size_t)p->stride[0] * h;
+        return TRUE;
+    }
+    case VPROC_PIX_AYUV:
+    case VPROC_PIX_BGRx:
+    case VPROC_PIX_BGRA:
+    case VPROC_PIX_RGBA:
+        p->stride[0] = w * 4;
+        p->size = (size_t)p->stride[0] * h;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static BOOL vproc_is_yuv420( enum vproc_pix fmt )
+{
+    return fmt == VPROC_PIX_NV12 || fmt == VPROC_PIX_I420 || fmt == VPROC_PIX_YV12;
+}
+
+static BOOL vproc_is_rgb( enum vproc_pix fmt )
+{
+    return fmt == VPROC_PIX_BGRx || fmt == VPROC_PIX_BGRA ||
+           fmt == VPROC_PIX_RGBA || fmt == VPROC_PIX_BGR;
+}
+
+static void vproc_rgb_to_yuv_coefs( int bt709, int full,
+                                    int *yr, int *yg, int *yb,
+                                    int *ur, int *ug, int *ub,
+                                    int *vr, int *vg, int *vb, int *yoff )
+{
+    double kr = bt709 ? 0.2126 : 0.299;
+    double kb = bt709 ? 0.0722 : 0.114;
+    double kg = 1.0 - kr - kb;
+    double ys = full ? 1.0 : 219.0 / 255.0;
+    double cs = full ? 1.0 : 224.0 / 255.0;
+    double us = 0.5 / (1.0 - kb) * cs;
+    double vs = 0.5 / (1.0 - kr) * cs;
+
+    *yr = (int)lround( ys * kr * 65536.0 );
+    *yg = (int)lround( ys * kg * 65536.0 );
+    *yb = (int)lround( ys * kb * 65536.0 );
+    *ur = (int)lround( -kr * us * 65536.0 );
+    *ug = (int)lround( -kg * us * 65536.0 );
+    *ub = (int)lround( (1.0 - kb) * us * 65536.0 );
+    *vr = (int)lround( (1.0 - kr) * vs * 65536.0 );
+    *vg = (int)lround( -kg * vs * 65536.0 );
+    *vb = (int)lround( -kb * vs * 65536.0 );
+    *yoff = full ? 0 : 16;
+}
+
+static void vproc_read_pixel( const BYTE *src, const struct vproc_planes *sp,
+                              enum vproc_pix fmt, UINT32 w, UINT32 h, BOOL bottom_up,
+                              int bt709, int full_range, UINT32 x, UINT32 y,
+                              BOOL want_rgb, int *c0, int *c1, int *c2, int *alpha )
+{
+    UINT32 mem_y;
+    int yv = 16, uv = 128, vv = 128, r = 0, g = 0, b = 0, a = 255;
+
+    if (x >= w) x = w - 1;
+    if (y >= h) y = h - 1;
+    mem_y = bottom_up ? (h - 1 - y) : y;
+
+    if (vproc_is_yuv420( fmt ))
+    {
+        UINT32 ch = (h + 1) / 2;
+        UINT32 c_mem_y = bottom_up ? (ch - 1 - (y / 2)) : (y / 2);
+        const BYTE *yr = src + sp->offset[0] + (size_t)sp->stride[0] * mem_y;
+
+        yv = yr[x];
+        if (fmt == VPROC_PIX_NV12)
+        {
+            const BYTE *uvr = src + sp->offset[1] + (size_t)sp->stride[1] * c_mem_y;
+            uv = uvr[(x & ~1u)];
+            vv = uvr[(x & ~1u) + 1];
+        }
+        else
+        {
+            int u_plane = (fmt == VPROC_PIX_I420) ? 1 : 2;
+            int v_plane = 3 - u_plane;
+            const BYTE *ur = src + sp->offset[u_plane] + (size_t)sp->stride[u_plane] * c_mem_y;
+            const BYTE *vr = src + sp->offset[v_plane] + (size_t)sp->stride[v_plane] * c_mem_y;
+            uv = ur[x / 2];
+            vv = vr[x / 2];
+        }
+        if (want_rgb)
+        {
+            struct mav_yuv_coefs c;
+            int yy, du = uv - 128, dv = vv - 128;
+            mav_yuv_coefs( bt709, full_range, &c );
+            yy = (yv - c.yoff) * c.y + 32768;
+            r = mav_clip8( (yy + c.rv * dv) >> 16 );
+            g = mav_clip8( (yy - c.gu * du - c.gv * dv) >> 16 );
+            b = mav_clip8( (yy + c.bu * du) >> 16 );
+        }
+    }
+    else if (fmt == VPROC_PIX_YUY2 || fmt == VPROC_PIX_UYVY || fmt == VPROC_PIX_YVYU)
+    {
+        const BYTE *row = src + (size_t)sp->stride[0] * mem_y + (size_t)(x & ~1u) * 2;
+        int odd = x & 1;
+        if (fmt == VPROC_PIX_YUY2)
+        {
+            yv = row[odd ? 2 : 0];
+            uv = row[1];
+            vv = row[3];
+        }
+        else if (fmt == VPROC_PIX_UYVY)
+        {
+            yv = row[odd ? 3 : 1];
+            uv = row[0];
+            vv = row[2];
+        }
+        else
+        {
+            yv = row[odd ? 2 : 0];
+            vv = row[1];
+            uv = row[3];
+        }
+        if (want_rgb)
+        {
+            struct mav_yuv_coefs c;
+            int yy, du = uv - 128, dv = vv - 128;
+            mav_yuv_coefs( bt709, full_range, &c );
+            yy = (yv - c.yoff) * c.y + 32768;
+            r = mav_clip8( (yy + c.rv * dv) >> 16 );
+            g = mav_clip8( (yy - c.gu * du - c.gv * dv) >> 16 );
+            b = mav_clip8( (yy + c.bu * du) >> 16 );
+        }
+    }
+    else if (fmt == VPROC_PIX_AYUV)
+    {
+        const BYTE *p = src + (size_t)sp->stride[0] * mem_y + (size_t)x * 4;
+        vv = p[0]; uv = p[1]; yv = p[2]; a = p[3];
+        if (want_rgb)
+        {
+            struct mav_yuv_coefs c;
+            int yy, du = uv - 128, dv = vv - 128;
+            mav_yuv_coefs( bt709, full_range, &c );
+            yy = (yv - c.yoff) * c.y + 32768;
+            r = mav_clip8( (yy + c.rv * dv) >> 16 );
+            g = mav_clip8( (yy - c.gu * du - c.gv * dv) >> 16 );
+            b = mav_clip8( (yy + c.bu * du) >> 16 );
+        }
+    }
+    else
+    {
+        UINT32 bpp = (fmt == VPROC_PIX_BGR) ? 3 : 4;
+        const BYTE *p = src + (size_t)sp->stride[0] * mem_y + (size_t)x * bpp;
+        if (fmt == VPROC_PIX_RGBA)
+        {
+            r = p[0]; g = p[1]; b = p[2]; a = p[3];
+        }
+        else
+        {
+            b = p[0]; g = p[1]; r = p[2];
+            a = (fmt == VPROC_PIX_BGRA) ? p[3] : 255;
+        }
+        if (!want_rgb)
+        {
+            int yr, yg, yb, ur, ug, ub, vr, vg, vb, yoff;
+            vproc_rgb_to_yuv_coefs( bt709, full_range, &yr, &yg, &yb, &ur, &ug, &ub, &vr, &vg, &vb, &yoff );
+            yv = mav_clip8( ((yr * r + yg * g + yb * b + 32768) >> 16) + yoff );
+            uv = mav_clip8( ((ur * r + ug * g + ub * b + 32768) >> 16) + 128 );
+            vv = mav_clip8( ((vr * r + vg * g + vb * b + 32768) >> 16) + 128 );
+        }
+    }
+
+    if (want_rgb)
+    {
+        *c0 = r; *c1 = g; *c2 = b;
+    }
+    else
+    {
+        *c0 = yv; *c1 = uv; *c2 = vv;
+    }
+    *alpha = a;
+}
+
+static void vproc_convert_frame( const struct vproc_transform *t,
+                                 const BYTE *src, const struct vproc_planes *sp,
+                                 BYTE *dst, const struct vproc_planes *dp )
+{
+    UINT32 w = t->out_w, h = t->out_h;
+    UINT32 ch = (h + 1) / 2, cw = (w + 1) / 2;
+    UINT32 x, y;
+    BOOL same_size = (t->in_w == w && t->in_h == h);
+    BOOL flip = (t->in_bottom_up != t->out_bottom_up);
+
+    /* Fast path 1: identical pixel format and dimensions */
+    if (same_size && t->in_fmt == t->out_fmt)
+    {
+        if (vproc_is_yuv420( t->in_fmt ))
+        {
+            UINT32 copy_y = w;
+            UINT32 copy_uv = (t->in_fmt == VPROC_PIX_NV12) ? cw * 2 : cw;
+            int nplanes = (t->in_fmt == VPROC_PIX_NV12) ? 2 : 3;
+            int pl;
+
+            for (y = 0; y < h; y++)
+            {
+                UINT32 dy = flip ? (h - 1 - y) : y;
+                memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
+                        src + sp->offset[0] + (size_t)sp->stride[0] * y, copy_y );
+            }
+            for (pl = 1; pl < nplanes; pl++)
+            {
+                for (y = 0; y < ch; y++)
+                {
+                    UINT32 dy = flip ? (ch - 1 - y) : y;
+                    memcpy( dst + dp->offset[pl] + (size_t)dp->stride[pl] * dy,
+                            src + sp->offset[pl] + (size_t)sp->stride[pl] * y, copy_uv );
+                }
+            }
+            return;
+        }
+        else
+        {
+            UINT32 row_bytes = vproc_min_row_bytes( t->in_fmt, w );
+            for (y = 0; y < h; y++)
+            {
+                UINT32 dy = flip ? (h - 1 - y) : y;
+                memcpy( dst + (size_t)dp->stride[0] * dy,
+                        src + (size_t)sp->stride[0] * y, row_bytes );
+            }
+            return;
+        }
+    }
+
+    /* Fast path 2: planar/semi-planar YUV 4:2:0 conversions at matching dimensions */
+    if (same_size && vproc_is_yuv420( t->in_fmt ) && vproc_is_yuv420( t->out_fmt ))
+    {
+        for (y = 0; y < h; y++)
+        {
+            UINT32 sy = t->in_bottom_up ? (h - 1 - y) : y;
+            UINT32 dy = t->out_bottom_up ? (h - 1 - y) : y;
+            memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
+                    src + sp->offset[0] + (size_t)sp->stride[0] * sy, w );
+        }
+        for (y = 0; y < ch; y++)
+        {
+            UINT32 sy = t->in_bottom_up ? (ch - 1 - y) : y;
+            UINT32 dy = t->out_bottom_up ? (ch - 1 - y) : y;
+            if (t->out_fmt == VPROC_PIX_NV12)
+            {
+                int u_pl = (t->in_fmt == VPROC_PIX_I420) ? 1 : 2;
+                int v_pl = 3 - u_pl;
+                const BYTE *ur = src + sp->offset[u_pl] + (size_t)sp->stride[u_pl] * sy;
+                const BYTE *vr = src + sp->offset[v_pl] + (size_t)sp->stride[v_pl] * sy;
+                BYTE *uvd = dst + dp->offset[1] + (size_t)dp->stride[1] * dy;
+                for (x = 0; x < cw; x++)
+                {
+                    uvd[2 * x + 0] = ur[x];
+                    uvd[2 * x + 1] = vr[x];
+                }
+            }
+            else if (t->in_fmt == VPROC_PIX_NV12)
+            {
+                int u_pl = (t->out_fmt == VPROC_PIX_I420) ? 1 : 2;
+                int v_pl = 3 - u_pl;
+                const BYTE *uvs = src + sp->offset[1] + (size_t)sp->stride[1] * sy;
+                BYTE *ud = dst + dp->offset[u_pl] + (size_t)dp->stride[u_pl] * dy;
+                BYTE *vd = dst + dp->offset[v_pl] + (size_t)dp->stride[v_pl] * dy;
+                for (x = 0; x < cw; x++)
+                {
+                    ud[x] = uvs[2 * x + 0];
+                    vd[x] = uvs[2 * x + 1];
+                }
+            }
+            else
+            {
+                /* I420 <-> YV12: swap chroma planes */
+                memcpy( dst + dp->offset[1] + (size_t)dp->stride[1] * dy,
+                        src + sp->offset[2] + (size_t)sp->stride[2] * sy, cw );
+                memcpy( dst + dp->offset[2] + (size_t)dp->stride[2] * dy,
+                        src + sp->offset[1] + (size_t)sp->stride[1] * sy, cw );
+            }
+        }
+        return;
+    }
+
+    /* Fast path 3: NV12 / I420 / YV12 -> RGB32 / ARGB32 / ABGR32 / RGB24 at matching dimensions */
+    if (same_size && vproc_is_yuv420( t->in_fmt ) && vproc_is_rgb( t->out_fmt ))
+    {
+        struct mav_yuv_coefs c;
+        int bpp = (t->out_fmt == VPROC_PIX_BGR) ? 3 : 4;
+        int ri = (t->out_fmt == VPROC_PIX_RGBA) ? 0 : 2;
+        int bi = 2 - ri;
+
+        mav_yuv_coefs( t->bt709, t->full_range, &c );
+        for (y = 0; y < h; y++)
+        {
+            UINT32 sy = t->in_bottom_up ? (h - 1 - y) : y;
+            UINT32 cy = t->in_bottom_up ? (ch - 1 - (y / 2)) : (y / 2);
+            UINT32 dy = t->out_bottom_up ? (h - 1 - y) : y;
+            const BYTE *yr = src + sp->offset[0] + (size_t)sp->stride[0] * sy;
+            BYTE *drow = dst + (size_t)dp->stride[0] * dy;
+
+            if (t->in_fmt == VPROC_PIX_NV12)
+            {
+                const BYTE *uvr = src + sp->offset[1] + (size_t)sp->stride[1] * cy;
+                for (x = 0; x + 1 < w; x += 2)
+                {
+                    int du = uvr[x] - 128, dv = uvr[x + 1] - 128;
+                    int crv = c.rv * dv, cguv = c.gu * du + c.gv * dv, cbu = c.bu * du;
+                    int y0 = (yr[x] - c.yoff) * c.y + 32768;
+                    int y1 = (yr[x + 1] - c.yoff) * c.y + 32768;
+                    BYTE *o0 = drow + (size_t)x * bpp, *o1 = o0 + bpp;
+
+                    o0[ri] = mav_clip8( (y0 + crv) >> 16 );
+                    o0[1]  = mav_clip8( (y0 - cguv) >> 16 );
+                    o0[bi] = mav_clip8( (y0 + cbu) >> 16 );
+                    if (bpp == 4) o0[3] = 0xff;
+
+                    o1[ri] = mav_clip8( (y1 + crv) >> 16 );
+                    o1[1]  = mav_clip8( (y1 - cguv) >> 16 );
+                    o1[bi] = mav_clip8( (y1 + cbu) >> 16 );
+                    if (bpp == 4) o1[3] = 0xff;
+                }
+                if (x < w)
+                {
+                    int du = uvr[x] - 128, dv = uvr[x + 1] - 128;
+                    int yy = (yr[x] - c.yoff) * c.y + 32768;
+                    BYTE *o0 = drow + (size_t)x * bpp;
+                    o0[ri] = mav_clip8( (yy + c.rv * dv) >> 16 );
+                    o0[1]  = mav_clip8( (yy - c.gu * du - c.gv * dv) >> 16 );
+                    o0[bi] = mav_clip8( (yy + c.bu * du) >> 16 );
+                    if (bpp == 4) o0[3] = 0xff;
+                }
+            }
+            else
+            {
+                int u_pl = (t->in_fmt == VPROC_PIX_I420) ? 1 : 2;
+                int v_pl = 3 - u_pl;
+                const BYTE *ur = src + sp->offset[u_pl] + (size_t)sp->stride[u_pl] * cy;
+                const BYTE *vr = src + sp->offset[v_pl] + (size_t)sp->stride[v_pl] * cy;
+                for (x = 0; x + 1 < w; x += 2)
+                {
+                    int du = ur[x / 2] - 128, dv = vr[x / 2] - 128;
+                    int crv = c.rv * dv, cguv = c.gu * du + c.gv * dv, cbu = c.bu * du;
+                    int y0 = (yr[x] - c.yoff) * c.y + 32768;
+                    int y1 = (yr[x + 1] - c.yoff) * c.y + 32768;
+                    BYTE *o0 = drow + (size_t)x * bpp, *o1 = o0 + bpp;
+
+                    o0[ri] = mav_clip8( (y0 + crv) >> 16 );
+                    o0[1]  = mav_clip8( (y0 - cguv) >> 16 );
+                    o0[bi] = mav_clip8( (y0 + cbu) >> 16 );
+                    if (bpp == 4) o0[3] = 0xff;
+
+                    o1[ri] = mav_clip8( (y1 + crv) >> 16 );
+                    o1[1]  = mav_clip8( (y1 - cguv) >> 16 );
+                    o1[bi] = mav_clip8( (y1 + cbu) >> 16 );
+                    if (bpp == 4) o1[3] = 0xff;
+                }
+                if (x < w)
+                {
+                    int du = ur[x / 2] - 128, dv = vr[x / 2] - 128;
+                    int yy = (yr[x] - c.yoff) * c.y + 32768;
+                    BYTE *o0 = drow + (size_t)x * bpp;
+                    o0[ri] = mav_clip8( (yy + c.rv * dv) >> 16 );
+                    o0[1]  = mav_clip8( (yy - c.gu * du - c.gv * dv) >> 16 );
+                    o0[bi] = mav_clip8( (yy + c.bu * du) >> 16 );
+                    if (bpp == 4) o0[3] = 0xff;
+                }
+            }
+        }
+        return;
+    }
+
+    /* General path: arbitrary pixel format conversion and/or nearest scaling */
+    {
+        BOOL want_rgb = vproc_is_rgb( t->out_fmt );
+
+        for (y = 0; y < h; y++)
+        {
+            UINT32 sy = (UINT32)(((UINT64)y * t->in_h) / h);
+            UINT32 dy = t->out_bottom_up ? (h - 1 - y) : y;
+
+            if (vproc_is_yuv420( t->out_fmt ))
+            {
+                BYTE *yd = dst + dp->offset[0] + (size_t)dp->stride[0] * dy;
+                UINT32 cy = t->out_bottom_up ? (ch - 1 - (y / 2)) : (y / 2);
+                for (x = 0; x < w; x++)
+                {
+                    UINT32 sx = (UINT32)(((UINT64)x * t->in_w) / w);
+                    int yv, uv, vv, a;
+                    vproc_read_pixel( src, sp, t->in_fmt, t->in_w, t->in_h, t->in_bottom_up,
+                                      t->bt709, t->full_range, sx, sy, FALSE, &yv, &uv, &vv, &a );
+                    yd[x] = (BYTE)yv;
+                    if (!(y & 1) && !(x & 1))
+                    {
+                        if (t->out_fmt == VPROC_PIX_NV12)
+                        {
+                            BYTE *uvd = dst + dp->offset[1] + (size_t)dp->stride[1] * cy;
+                            uvd[x] = (BYTE)uv;
+                            uvd[x + 1] = (BYTE)vv;
+                        }
+                        else
+                        {
+                            int u_pl = (t->out_fmt == VPROC_PIX_I420) ? 1 : 2;
+                            int v_pl = 3 - u_pl;
+                            dst[dp->offset[u_pl] + (size_t)dp->stride[u_pl] * cy + x / 2] = (BYTE)uv;
+                            dst[dp->offset[v_pl] + (size_t)dp->stride[v_pl] * cy + x / 2] = (BYTE)vv;
+                        }
+                    }
+                }
+            }
+            else if (t->out_fmt == VPROC_PIX_YUY2 || t->out_fmt == VPROC_PIX_UYVY || t->out_fmt == VPROC_PIX_YVYU)
+            {
+                BYTE *drow = dst + (size_t)dp->stride[0] * dy;
+                for (x = 0; x < w; x += 2)
+                {
+                    UINT32 sx0 = (UINT32)(((UINT64)x * t->in_w) / w);
+                    UINT32 sx1 = (UINT32)(((UINT64)(x + 1 < w ? x + 1 : x) * t->in_w) / w);
+                    int y0, u0, v0, y1, u1, v1, a;
+                    BYTE *o = drow + (size_t)x * 2;
+                    vproc_read_pixel( src, sp, t->in_fmt, t->in_w, t->in_h, t->in_bottom_up,
+                                      t->bt709, t->full_range, sx0, sy, FALSE, &y0, &u0, &v0, &a );
+                    vproc_read_pixel( src, sp, t->in_fmt, t->in_w, t->in_h, t->in_bottom_up,
+                                      t->bt709, t->full_range, sx1, sy, FALSE, &y1, &u1, &v1, &a );
+                    if (t->out_fmt == VPROC_PIX_YUY2)
+                    {
+                        o[0] = (BYTE)y0; o[1] = (BYTE)u0; o[2] = (BYTE)y1; o[3] = (BYTE)v0;
+                    }
+                    else if (t->out_fmt == VPROC_PIX_UYVY)
+                    {
+                        o[0] = (BYTE)u0; o[1] = (BYTE)y0; o[2] = (BYTE)v0; o[3] = (BYTE)y1;
+                    }
+                    else
+                    {
+                        o[0] = (BYTE)y0; o[1] = (BYTE)v0; o[2] = (BYTE)y1; o[3] = (BYTE)u0;
+                    }
+                }
+            }
+            else
+            {
+                BYTE *drow = dst + (size_t)dp->stride[0] * dy;
+                UINT32 bpp = (t->out_fmt == VPROC_PIX_BGR) ? 3 : 4;
+                for (x = 0; x < w; x++)
+                {
+                    UINT32 sx = (UINT32)(((UINT64)x * t->in_w) / w);
+                    int c0, c1, c2, a;
+                    BYTE *o = drow + (size_t)x * bpp;
+                    vproc_read_pixel( src, sp, t->in_fmt, t->in_w, t->in_h, t->in_bottom_up,
+                                      t->bt709, t->full_range, sx, sy, want_rgb, &c0, &c1, &c2, &a );
+                    if (t->out_fmt == VPROC_PIX_AYUV)
+                    {
+                        o[0] = (BYTE)c2; o[1] = (BYTE)c1; o[2] = (BYTE)c0; o[3] = (BYTE)a;
+                    }
+                    else if (t->out_fmt == VPROC_PIX_RGBA)
+                    {
+                        o[0] = (BYTE)c0; o[1] = (BYTE)c1; o[2] = (BYTE)c2; o[3] = (BYTE)a;
+                    }
+                    else if (t->out_fmt == VPROC_PIX_BGR)
+                    {
+                        o[0] = (BYTE)c2; o[1] = (BYTE)c1; o[2] = (BYTE)c0;
+                    }
+                    else
+                    {
+                        o[0] = (BYTE)c2; o[1] = (BYTE)c1; o[2] = (BYTE)c0;
+                        o[3] = (t->out_fmt == VPROC_PIX_BGRA) ? (BYTE)a : 0xff;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static NTSTATUS vproc_create( struct wg_transform_create_params *params )
+{
+    const MFVIDEOFORMAT *in = video_format( &params->input_type );
+    const MFVIDEOFORMAT *out = video_format( &params->output_type );
+    enum vproc_pix in_fmt, out_fmt;
+    struct vproc_transform *t;
+
+    if (!in || !out) return STATUS_NOT_SUPPORTED;
+    in_fmt = vproc_pix_from_guid( &in->guidFormat );
+    out_fmt = vproc_pix_from_guid( &out->guidFormat );
+    if (!in_fmt || !out_fmt) return STATUS_NOT_SUPPORTED;
+
+    if (!in->videoInfo.dwWidth || !in->videoInfo.dwHeight ||
+        !out->videoInfo.dwWidth || !out->videoInfo.dwHeight ||
+        in->videoInfo.dwWidth > MAV_MAX_DIMENSION || in->videoInfo.dwHeight > MAV_MAX_DIMENSION ||
+        out->videoInfo.dwWidth > MAV_MAX_DIMENSION || out->videoInfo.dwHeight > MAV_MAX_DIMENSION)
+        return STATUS_INVALID_PARAMETER;
+
+    if (!(t = calloc( 1, sizeof(*t) ))) return STATUS_NO_MEMORY;
+    pthread_mutex_init( &t->lock, NULL );
+    t->magic = MADEIRA_WG_VPROC_MAGIC;
+    t->in_fmt = in_fmt;
+    t->out_fmt = out_fmt;
+    t->in_w = in->videoInfo.dwWidth;
+    t->in_h = in->videoInfo.dwHeight;
+    t->out_w = out->videoInfo.dwWidth;
+    t->out_h = out->videoInfo.dwHeight;
+    t->in_bottom_up = !!(in->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep);
+    t->out_bottom_up = !!(out->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep);
+
+    switch (in->videoInfo.TransferMatrix)
+    {
+    case MFVideoTransferMatrix_BT709: t->bt709 = 1; break;
+    case MFVideoTransferMatrix_BT601: t->bt709 = 0; break;
+    default: t->bt709 = t->in_h >= 720; break;
+    }
+    t->full_range = (in->videoInfo.NominalRange == MFNominalRange_0_255);
+
+    t->out_format_size = params->output_type.format_size;
+    if (!(t->out_format = malloc( t->out_format_size )))
+    {
+        pthread_mutex_destroy( &t->lock );
+        free( t );
+        return STATUS_NO_MEMORY;
+    }
+    memcpy( t->out_format, out, t->out_format_size );
+
+    params->transform = (wg_transform_t)(UINT_PTR)t;
+    WMA_LOG( "vproc created %s %ux%u%s -> %s %ux%u%s (bt%d %s, transform %p)\n",
+             vproc_pix_name( t->in_fmt ), t->in_w, t->in_h, t->in_bottom_up ? " bottom-up" : "",
+             vproc_pix_name( t->out_fmt ), t->out_w, t->out_h, t->out_bottom_up ? " bottom-up" : "",
+             t->bt709 ? 709 : 601, t->full_range ? "full" : "limited", t );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS vproc_destroy( struct vproc_transform *t )
+{
+    pthread_mutex_lock( &t->lock );
+    t->magic = 0;
+    free( t->out_format );
+    free( t->in_buf );
+    pthread_mutex_unlock( &t->lock );
+    pthread_mutex_destroy( &t->lock );
+    free( t );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS vproc_push_data( struct vproc_transform *t, struct wg_sample *sample,
+                                 const void *data, HRESULT *result )
+{
+    struct vproc_planes sp;
+
+    if (sample->size && !data) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &t->lock );
+    if (t->has_frame)
+    {
+        *result = MF_E_NOTACCEPTING;
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_SUCCESS;
+    }
+    if (!vproc_calc_planes( t->in_fmt, t->in_w, t->in_h, sample->stride, sample->size, TRUE, &sp ) ||
+        sample->size < sp.size)
+    {
+        *result = E_INVALIDARG;
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_SUCCESS;
+    }
+    if (!buffer_reserve( &t->in_buf, &t->in_cap, sample->size ))
+    {
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_NO_MEMORY;
+    }
+    memcpy( t->in_buf, data, sample->size );
+    t->in_size = sample->size;
+    t->in_stride = sample->stride;
+    t->pts = sample->pts;
+    t->duration = sample->duration;
+    t->flags = sample->flags & (WG_SAMPLE_FLAG_HAS_PTS | WG_SAMPLE_FLAG_HAS_DURATION |
+                                WG_SAMPLE_FLAG_SYNC_POINT | WG_SAMPLE_FLAG_DISCONTINUITY);
+    t->has_frame = TRUE;
+    pthread_mutex_unlock( &t->lock );
+
+    *result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS vproc_read_data( struct vproc_transform *t, struct wg_sample *sample,
+                                 void *data, HRESULT *result )
+{
+    struct vproc_planes sp, dp;
+
+    if (sample->max_size && !data) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &t->lock );
+    if (!t->has_frame)
+    {
+        sample->size = 0;
+        pthread_mutex_unlock( &t->lock );
+        *result = MF_E_TRANSFORM_NEED_MORE_INPUT;
+        return STATUS_SUCCESS;
+    }
+    if (!vproc_calc_planes( t->in_fmt, t->in_w, t->in_h, t->in_stride, t->in_size, TRUE, &sp ))
+    {
+        t->has_frame = FALSE;
+        sample->size = 0;
+        pthread_mutex_unlock( &t->lock );
+        *result = E_FAIL;
+        return STATUS_SUCCESS;
+    }
+    if (!vproc_calc_planes( t->out_fmt, t->out_w, t->out_h, sample->stride, sample->max_size, FALSE, &dp ) ||
+        dp.size > sample->max_size || dp.size > UINT32_MAX)
+    {
+        sample->size = 0;
+        pthread_mutex_unlock( &t->lock );
+        *result = MF_E_BUFFERTOOSMALL;
+        return STATUS_SUCCESS;
+    }
+
+    vproc_convert_frame( t, t->in_buf, &sp, (BYTE *)data, &dp );
+    sample->size = (UINT32)dp.size;
+    sample->pts = t->pts;
+    sample->duration = t->duration;
+    sample->flags &= ~(WG_SAMPLE_FLAG_INCOMPLETE | WG_SAMPLE_FLAG_HAS_PTS |
+                       WG_SAMPLE_FLAG_HAS_DURATION | WG_SAMPLE_FLAG_DISCONTINUITY);
+    sample->flags |= (t->flags | WG_SAMPLE_FLAG_SYNC_POINT);
+    t->has_frame = FALSE;
+    pthread_mutex_unlock( &t->lock );
+
+    *result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS vproc_get_output_type( struct vproc_transform *t, struct wg_media_type *type )
+{
+    UINT32 size;
+
+    pthread_mutex_lock( &t->lock );
+    size = t->out_format_size;
+    type->major = madeira_MFMediaType_Video;
+    if (!type->u.format || type->format_size < size)
+    {
+        type->format_size = size;
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    memcpy( type->u.format, t->out_format, size );
+    type->format_size = size;
+    pthread_mutex_unlock( &t->lock );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS vproc_set_output_type( struct vproc_transform *t, const struct wg_media_type *type )
+{
+    const MFVIDEOFORMAT *out = video_format( type );
+    enum vproc_pix out_fmt;
+    BYTE *copy;
+
+    if (!out) return STATUS_NOT_SUPPORTED;
+    out_fmt = vproc_pix_from_guid( &out->guidFormat );
+    if (!out_fmt) return STATUS_NOT_SUPPORTED;
+    if (!out->videoInfo.dwWidth || !out->videoInfo.dwHeight ||
+        out->videoInfo.dwWidth > MAV_MAX_DIMENSION || out->videoInfo.dwHeight > MAV_MAX_DIMENSION)
+        return STATUS_INVALID_PARAMETER;
+
+    if (!(copy = malloc( type->format_size ))) return STATUS_NO_MEMORY;
+    memcpy( copy, out, type->format_size );
+
+    pthread_mutex_lock( &t->lock );
+    t->has_frame = FALSE;
+    t->out_fmt = out_fmt;
+    t->out_w = out->videoInfo.dwWidth;
+    t->out_h = out->videoInfo.dwHeight;
+    t->out_bottom_up = !!(out->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep);
+    free( t->out_format );
+    t->out_format = copy;
+    t->out_format_size = type->format_size;
+    pthread_mutex_unlock( &t->lock );
+    return STATUS_SUCCESS;
+}
+
+static BOOL resamp_sample_format( UINT tag, UINT bits, enum AVSampleFormat *fmt, BOOL *is_s24 )
+{
+    *is_s24 = FALSE;
+    if (tag == WAVE_FORMAT_IEEE_FLOAT)
+    {
+        if (bits == 32) { *fmt = AV_SAMPLE_FMT_FLT; return TRUE; }
+        if (bits == 64) { *fmt = AV_SAMPLE_FMT_DBL; return TRUE; }
+        return FALSE;
+    }
+    if (tag == WAVE_FORMAT_PCM)
+    {
+        switch (bits)
+        {
+        case 8:  *fmt = AV_SAMPLE_FMT_U8;  return TRUE;
+        case 16: *fmt = AV_SAMPLE_FMT_S16; return TRUE;
+        case 24: *fmt = AV_SAMPLE_FMT_S32; *is_s24 = TRUE; return TRUE;
+        case 32: *fmt = AV_SAMPLE_FMT_S32; return TRUE;
+        default: return FALSE;
+        }
+    }
+    return FALSE;
+}
+
+static NTSTATUS resamp_rebuild_swr( struct pcm_resamp_transform *r )
+{
+    int err;
+
+    swr_free( &r->swr );
+    err = swr_alloc_set_opts2( &r->swr, &r->out_layout, r->out_sample_fmt, r->out_rate,
+                               &r->in_layout, r->in_sample_fmt, r->in_rate, 0, NULL );
+    if (err < 0 || !r->swr) return STATUS_NO_MEMORY;
+    if (swr_init( r->swr ) < 0)
+    {
+        swr_free( &r->swr );
+        return STATUS_UNSUCCESSFUL;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS resamp_create( struct wg_transform_create_params *params,
+                               const WAVEFORMATEX *in, UINT in_tag,
+                               const WAVEFORMATEX *out, UINT out_tag )
+{
+    enum AVSampleFormat in_fmt, out_fmt;
+    BOOL in_s24 = FALSE, out_s24 = FALSE;
+    struct pcm_resamp_transform *r;
+    NTSTATUS status;
+
+    if (!resamp_sample_format( in_tag, in->wBitsPerSample, &in_fmt, &in_s24 ) ||
+        !resamp_sample_format( out_tag, out->wBitsPerSample, &out_fmt, &out_s24 ))
+        return STATUS_NOT_SUPPORTED;
+    if (!in->nChannels || in->nChannels > MAV_MAX_CHANNELS || !in->nSamplesPerSec || in->nSamplesPerSec > 768000 ||
+        !out->nChannels || out->nChannels > MAV_MAX_CHANNELS || !out->nSamplesPerSec || out->nSamplesPerSec > 768000)
+        return STATUS_INVALID_PARAMETER;
+
+    if (!(r = calloc( 1, sizeof(*r) ))) return STATUS_NO_MEMORY;
+    pthread_mutex_init( &r->lock, NULL );
+    r->magic = MADEIRA_WG_RESAMP_MAGIC;
+    r->in_sample_fmt = in_fmt;
+    r->out_sample_fmt = out_fmt;
+    r->in_s24 = in_s24;
+    r->out_s24 = out_s24;
+    r->in_rate = in->nSamplesPerSec;
+    r->out_rate = out->nSamplesPerSec;
+    r->in_channels = in->nChannels;
+    r->out_channels = out->nChannels;
+    r->in_frame_size = in->nChannels * (in->wBitsPerSample / 8);
+    r->out_frame_size = out->nChannels * (out->wBitsPerSample / 8);
+    layout_from_mask( &r->in_layout, channel_mask( in, params->input_type.format_size ), in->nChannels );
+    layout_from_mask( &r->out_layout, channel_mask( out, params->output_type.format_size ), out->nChannels );
+
+    r->out_format_size = params->output_type.format_size;
+    if (!(r->out_format = malloc( r->out_format_size )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto fail;
+    }
+    memcpy( r->out_format, out, r->out_format_size );
+
+    if ((status = resamp_rebuild_swr( r ))) goto fail;
+
+    params->transform = (wg_transform_t)(UINT_PTR)r;
+    WMA_LOG( "resampler created %uHz %uch %ubit -> %uHz %uch %ubit (transform %p)\n",
+             r->in_rate, r->in_channels, (UINT)in->wBitsPerSample,
+             r->out_rate, r->out_channels, (UINT)out->wBitsPerSample, r );
+    return STATUS_SUCCESS;
+
+fail:
+    swr_free( &r->swr );
+    av_channel_layout_uninit( &r->in_layout );
+    av_channel_layout_uninit( &r->out_layout );
+    free( r->out_format );
+    pthread_mutex_destroy( &r->lock );
+    free( r );
+    return status;
+}
+
+static NTSTATUS resamp_destroy( struct pcm_resamp_transform *r )
+{
+    pthread_mutex_lock( &r->lock );
+    r->magic = 0;
+    swr_free( &r->swr );
+    av_channel_layout_uninit( &r->in_layout );
+    av_channel_layout_uninit( &r->out_layout );
+    free( r->out_format );
+    free( r->in_buf );
+    free( r->s24_buf );
+    free( r->pcm_buf );
+    pthread_mutex_unlock( &r->lock );
+    pthread_mutex_destroy( &r->lock );
+    free( r );
+    return STATUS_SUCCESS;
+}
+
+static void resamp_pcm_compact( struct pcm_resamp_transform *r )
+{
+    if (!r->pcm_pos) return;
+    if (r->pcm_pos >= r->pcm_len)
+    {
+        r->pcm_pos = r->pcm_len = 0;
+        return;
+    }
+    memmove( r->pcm_buf, r->pcm_buf + r->pcm_pos, r->pcm_len - r->pcm_pos );
+    r->pcm_len -= r->pcm_pos;
+    r->pcm_pos = 0;
+}
+
+static NTSTATUS resamp_convert_locked( struct pcm_resamp_transform *r, const BYTE *src, int in_frames )
+{
+    UINT32 conv_bps = r->out_s24 ? 4 : (r->out_frame_size / r->out_channels);
+    size_t conv_frame_size = (size_t)r->out_channels * conv_bps;
+    const uint8_t *in_ptr[1] = { src };
+    int out_samples, converted;
+    size_t need;
+    uint8_t *dst;
+
+    if (!r->swr) return STATUS_UNSUCCESSFUL;
+    if (src && in_frames > 0 && r->in_s24)
+    {
+        size_t samples = (size_t)in_frames * r->in_channels, i;
+        if (!buffer_reserve( &r->s24_buf, &r->s24_cap, samples * 4 ))
+            return STATUS_NO_MEMORY;
+        for (i = 0; i < samples; i++)
+        {
+            r->s24_buf[i * 4 + 0] = 0;
+            r->s24_buf[i * 4 + 1] = src[i * 3 + 0];
+            r->s24_buf[i * 4 + 2] = src[i * 3 + 1];
+            r->s24_buf[i * 4 + 3] = src[i * 3 + 2];
+        }
+        in_ptr[0] = r->s24_buf;
+    }
+
+    out_samples = swr_get_out_samples( r->swr, src ? in_frames : 0 );
+    if (out_samples <= 0) return STATUS_SUCCESS;
+    need = r->pcm_len + (size_t)out_samples * conv_frame_size;
+    if (!buffer_reserve( &r->pcm_buf, &r->pcm_cap, need )) return STATUS_NO_MEMORY;
+
+    dst = r->pcm_buf + r->pcm_len;
+    converted = swr_convert( r->swr, &dst, out_samples, src ? in_ptr : NULL, src ? in_frames : 0 );
+    if (converted < 0) return STATUS_UNSUCCESSFUL;
+    if (!converted) return STATUS_SUCCESS;
+
+    if (r->out_s24)
+    {
+        size_t samples = (size_t)converted * r->out_channels, i;
+        for (i = 0; i < samples; i++)
+        {
+            dst[i * 3 + 0] = dst[i * 4 + 1];
+            dst[i * 3 + 1] = dst[i * 4 + 2];
+            dst[i * 3 + 2] = dst[i * 4 + 3];
+        }
+    }
+    r->pcm_len += (size_t)converted * r->out_frame_size;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS resamp_push_data( struct pcm_resamp_transform *r, struct wg_sample *sample,
+                                  const void *data, HRESULT *result )
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    size_t whole, used;
+
+    if (sample->size && !data) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &r->lock );
+    if (r->pcm_len > r->pcm_pos)
+    {
+        *result = MF_E_NOTACCEPTING;
+        pthread_mutex_unlock( &r->lock );
+        return STATUS_SUCCESS;
+    }
+    if (sample->size && data)
+    {
+        if (!buffer_reserve( &r->in_buf, &r->in_cap, r->in_len + sample->size ))
+        {
+            pthread_mutex_unlock( &r->lock );
+            return STATUS_NO_MEMORY;
+        }
+        memcpy( r->in_buf + r->in_len, data, sample->size );
+        r->in_len += sample->size;
+    }
+    if (!r->have_pts && (sample->flags & WG_SAMPLE_FLAG_HAS_PTS))
+    {
+        r->pts = sample->pts;
+        r->have_pts = TRUE;
+    }
+    if (sample->flags & WG_SAMPLE_FLAG_DISCONTINUITY) r->discontinuity = TRUE;
+
+    resamp_pcm_compact( r );
+    whole = r->in_len / r->in_frame_size;
+    if (whole)
+    {
+        status = resamp_convert_locked( r, r->in_buf, (int)whole );
+        used = whole * r->in_frame_size;
+        if (!status)
+        {
+            if (used < r->in_len)
+                memmove( r->in_buf, r->in_buf + used, r->in_len - used );
+            r->in_len -= used;
+        }
+    }
+    pthread_mutex_unlock( &r->lock );
+
+    *result = status ? E_FAIL : S_OK;
+    return status ? status : STATUS_SUCCESS;
+}
+
+static NTSTATUS resamp_read_data( struct pcm_resamp_transform *r, struct wg_sample *sample,
+                                  void *data, HRESULT *result )
+{
+    size_t avail, copy, frames;
+
+    if (sample->max_size && !data) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &r->lock );
+    avail = r->pcm_len - r->pcm_pos;
+    if (!avail)
+    {
+        sample->size = 0;
+        pthread_mutex_unlock( &r->lock );
+        *result = MF_E_TRANSFORM_NEED_MORE_INPUT;
+        return STATUS_SUCCESS;
+    }
+    copy = avail < sample->max_size ? avail : sample->max_size;
+    copy -= copy % r->out_frame_size;
+    if (!copy)
+    {
+        sample->size = 0;
+        pthread_mutex_unlock( &r->lock );
+        *result = MF_E_TRANSFORM_NEED_MORE_INPUT;
+        return STATUS_SUCCESS;
+    }
+
+    memcpy( data, r->pcm_buf + r->pcm_pos, copy );
+    sample->size = (UINT32)copy;
+    frames = copy / r->out_frame_size;
+
+    sample->flags &= ~(WG_SAMPLE_FLAG_INCOMPLETE | WG_SAMPLE_FLAG_HAS_PTS |
+                       WG_SAMPLE_FLAG_HAS_DURATION | WG_SAMPLE_FLAG_DISCONTINUITY);
+    sample->flags |= WG_SAMPLE_FLAG_SYNC_POINT;
+    if (r->have_pts)
+    {
+        sample->flags |= WG_SAMPLE_FLAG_HAS_PTS;
+        sample->pts = r->pts;
+    }
+    sample->flags |= WG_SAMPLE_FLAG_HAS_DURATION;
+    sample->duration = (UINT64)frames * 10000000 / r->out_rate;
+    r->pts += (INT64)sample->duration;
+    if (r->discontinuity)
+    {
+        sample->flags |= WG_SAMPLE_FLAG_DISCONTINUITY;
+        r->discontinuity = FALSE;
+    }
+
+    r->pcm_pos += copy;
+    if (r->pcm_pos < r->pcm_len)
+        sample->flags |= WG_SAMPLE_FLAG_INCOMPLETE;
+    else
+        resamp_pcm_compact( r );
+
+    pthread_mutex_unlock( &r->lock );
+    *result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS resamp_get_output_type( struct pcm_resamp_transform *r, struct wg_media_type *type )
+{
+    UINT32 size;
+
+    pthread_mutex_lock( &r->lock );
+    size = r->out_format_size;
+    type->major = madeira_MFMediaType_Audio;
+    if (!type->u.format || type->format_size < size)
+    {
+        type->format_size = size;
+        pthread_mutex_unlock( &r->lock );
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    memcpy( type->u.format, r->out_format, size );
+    type->format_size = size;
+    pthread_mutex_unlock( &r->lock );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS resamp_set_output_type( struct pcm_resamp_transform *r, const struct wg_media_type *type )
+{
+    const WAVEFORMATEX *out = audio_format( type );
+    enum AVSampleFormat out_fmt;
+    AVChannelLayout out_layout = {0};
+    BOOL out_s24 = FALSE;
+    BYTE *copy;
+    UINT tag;
+    NTSTATUS status;
+
+    if (!out) return STATUS_NOT_SUPPORTED;
+    tag = format_tag( out, type->format_size );
+    if (!resamp_sample_format( tag, out->wBitsPerSample, &out_fmt, &out_s24 ))
+        return STATUS_NOT_SUPPORTED;
+    if (!out->nChannels || out->nChannels > MAV_MAX_CHANNELS || !out->nSamplesPerSec || out->nSamplesPerSec > 768000)
+        return STATUS_NOT_SUPPORTED;
+
+    if (!(copy = malloc( type->format_size ))) return STATUS_NO_MEMORY;
+    memcpy( copy, out, type->format_size );
+    layout_from_mask( &out_layout, channel_mask( out, type->format_size ), out->nChannels );
+
+    pthread_mutex_lock( &r->lock );
+    r->pcm_pos = r->pcm_len = 0;
+    av_channel_layout_uninit( &r->out_layout );
+    r->out_layout = out_layout;
+    r->out_sample_fmt = out_fmt;
+    r->out_s24 = out_s24;
+    r->out_rate = out->nSamplesPerSec;
+    r->out_channels = out->nChannels;
+    r->out_frame_size = out->nChannels * (out->wBitsPerSample / 8);
+    free( r->out_format );
+    r->out_format = copy;
+    r->out_format_size = type->format_size;
+    status = resamp_rebuild_swr( r );
+    pthread_mutex_unlock( &r->lock );
+    return status;
+}
+
+static NTSTATUS resamp_drain( struct pcm_resamp_transform *r )
+{
+    NTSTATUS status;
+
+    pthread_mutex_lock( &r->lock );
+    status = resamp_convert_locked( r, NULL, 0 );
+    pthread_mutex_unlock( &r->lock );
+    return status;
+}
+
+static NTSTATUS resamp_flush( struct pcm_resamp_transform *r )
+{
+    NTSTATUS status;
+
+    pthread_mutex_lock( &r->lock );
+    r->in_len = 0;
+    r->pcm_pos = r->pcm_len = 0;
+    r->have_pts = FALSE;
+    r->pts = 0;
+    r->discontinuity = TRUE;
+    status = resamp_rebuild_swr( r );
+    pthread_mutex_unlock( &r->lock );
+    return status;
+}
+
+/***********************************************************************
  *           wg_transform_create
  */
 static NTSTATUS transform_create( struct wg_transform_create_params *params )
 {
-    const WAVEFORMATEX *in = audio_format( &params->input_type );
-    const WAVEFORMATEX *out = audio_format( &params->output_type );
+    const WAVEFORMATEX *in;
+    const WAVEFORMATEX *out;
     struct wma_transform *transform;
     enum AVCodecID codec_id;
     UINT in_tag, out_tag;
@@ -1620,15 +2904,25 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
 
     params->transform = 0;
 
-    if (!in || !out)
+    if (IsEqualGUID( &params->input_type.major, &madeira_MFMediaType_Video ) &&
+        IsEqualGUID( &params->output_type.major, &madeira_MFMediaType_Video ))
     {
-        /* Video, or a malformed block: winegstreamer's other transforms live
-         * here too and this port has no replacement for them. */
-        return STATUS_NOT_SUPPORTED;
+        pthread_once( &wma_av_log_once, wma_install_av_log );
+        return vproc_create( params );
     }
+
+    in = audio_format( &params->input_type );
+    out = audio_format( &params->output_type );
+    if (!in || !out) return STATUS_NOT_SUPPORTED;
 
     in_tag = format_tag( in, params->input_type.format_size );
     out_tag = format_tag( out, params->output_type.format_size );
+    if ((in_tag == WAVE_FORMAT_PCM || in_tag == WAVE_FORMAT_IEEE_FLOAT) &&
+        (out_tag == WAVE_FORMAT_PCM || out_tag == WAVE_FORMAT_IEEE_FLOAT))
+    {
+        pthread_once( &wma_av_log_once, wma_install_av_log );
+        return resamp_create( params, in, in_tag, out, out_tag );
+    }
     if ((codec_id = codec_id_from_tag( in_tag )) == AV_CODEC_ID_NONE)
     {
         WMA_LOG( "input format tag %#x is not a WMA family stream; refusing\n", in_tag );
@@ -1790,8 +3084,13 @@ fail:
 
 static NTSTATUS transform_destroy( wg_transform_t handle )
 {
-    struct wma_transform *transform = get_transform( handle );
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC) return vproc_destroy( (struct vproc_transform *)(UINT_PTR)handle );
+    if (magic == MADEIRA_WG_RESAMP_MAGIC) return resamp_destroy( (struct pcm_resamp_transform *)(UINT_PTR)handle );
+
+    transform = get_transform( handle );
     if (!transform) return STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &transform->lock );
@@ -1827,10 +3126,18 @@ static NTSTATUS transform_destroy( wg_transform_t handle )
 static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sample,
                                      const void *data, HRESULT *result )
 {
-    struct wma_transform *transform = get_transform( handle );
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
     NTSTATUS status;
 
-    if (!transform || !sample) return STATUS_INVALID_HANDLE;
+    if (!sample) return STATUS_INVALID_HANDLE;
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+        return vproc_push_data( (struct vproc_transform *)(UINT_PTR)handle, sample, data, result );
+    if (magic == MADEIRA_WG_RESAMP_MAGIC)
+        return resamp_push_data( (struct pcm_resamp_transform *)(UINT_PTR)handle, sample, data, result );
+
+    transform = get_transform( handle );
+    if (!transform) return STATUS_INVALID_HANDLE;
     /* No fake success: bytes with nowhere to read
      * them from is a caller bug, and quietly accepting them would look like a
      * decoder that swallows audio. */
@@ -1898,10 +3205,18 @@ static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sa
 static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sample,
                                      void *data, HRESULT *result )
 {
-    struct wma_transform *transform = get_transform( handle );
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
     size_t avail, copy, frames;
 
-    if (!transform || !sample) return STATUS_INVALID_HANDLE;
+    if (!sample) return STATUS_INVALID_HANDLE;
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+        return vproc_read_data( (struct vproc_transform *)(UINT_PTR)handle, sample, data, result );
+    if (magic == MADEIRA_WG_RESAMP_MAGIC)
+        return resamp_read_data( (struct pcm_resamp_transform *)(UINT_PTR)handle, sample, data, result );
+
+    transform = get_transform( handle );
+    if (!transform) return STATUS_INVALID_HANDLE;
     /* Consuming PCM into a buffer that does not exist would lose it silently. */
     if (sample->max_size && !data) return STATUS_INVALID_PARAMETER;
 
@@ -1964,9 +3279,16 @@ static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sa
  */
 static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_media_type *type )
 {
-    struct wma_transform *transform = get_transform( handle );
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
     UINT32 size;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+        return vproc_get_output_type( (struct vproc_transform *)(UINT_PTR)handle, type );
+    if (magic == MADEIRA_WG_RESAMP_MAGIC)
+        return resamp_get_output_type( (struct pcm_resamp_transform *)(UINT_PTR)handle, type );
+
+    transform = get_transform( handle );
     if (!transform) return STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &transform->lock );
@@ -1989,13 +3311,21 @@ static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_medi
 
 static NTSTATUS transform_set_output_type( wg_transform_t handle, const struct wg_media_type *type )
 {
-    struct wma_transform *transform = get_transform( handle );
-    const WAVEFORMATEX *out = audio_format( type );
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
+    const WAVEFORMATEX *out;
     enum AVSampleFormat sample_fmt;
     AVChannelLayout layout = {0};
     BYTE *copy;
     UINT tag;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+        return vproc_set_output_type( (struct vproc_transform *)(UINT_PTR)handle, type );
+    if (magic == MADEIRA_WG_RESAMP_MAGIC)
+        return resamp_set_output_type( (struct pcm_resamp_transform *)(UINT_PTR)handle, type );
+
+    transform = get_transform( handle );
+    out = audio_format( type );
     if (!transform) return STATUS_INVALID_HANDLE;
     if (!out) return STATUS_NOT_SUPPORTED;
 
@@ -2098,8 +3428,27 @@ static NTSTATUS wma_transform_read_data( void *args )
 static NTSTATUS wma_transform_get_status( void *args )
 {
     struct wg_transform_get_status_params *params = args;
-    struct wma_transform *transform = get_transform( params->transform );
+    UINT32 magic = transform_magic( params->transform );
+    struct wma_transform *transform;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+    {
+        struct vproc_transform *t = (struct vproc_transform *)(UINT_PTR)params->transform;
+        pthread_mutex_lock( &t->lock );
+        params->accepts_input = !t->has_frame;
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_SUCCESS;
+    }
+    if (magic == MADEIRA_WG_RESAMP_MAGIC)
+    {
+        struct pcm_resamp_transform *r = (struct pcm_resamp_transform *)(UINT_PTR)params->transform;
+        pthread_mutex_lock( &r->lock );
+        params->accepts_input = (r->pcm_len == r->pcm_pos);
+        pthread_mutex_unlock( &r->lock );
+        return STATUS_SUCCESS;
+    }
+
+    transform = get_transform( params->transform );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     params->accepts_input = (transform->pcm_len == transform->pcm_pos);
@@ -2109,9 +3458,15 @@ static NTSTATUS wma_transform_get_status( void *args )
 
 static NTSTATUS wma_transform_drain( void *args )
 {
-    struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
+    wg_transform_t handle = *(wg_transform_t *)args;
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
     NTSTATUS status;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC) return STATUS_SUCCESS;
+    if (magic == MADEIRA_WG_RESAMP_MAGIC) return resamp_drain( (struct pcm_resamp_transform *)(UINT_PTR)handle );
+
+    transform = get_transform( handle );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     WMA_LOG( "drain: transform=%p after %u packets\n", transform, transform->packet_count );
@@ -2139,8 +3494,21 @@ static NTSTATUS wma_transform_drain( void *args )
 
 static NTSTATUS wma_transform_flush( void *args )
 {
-    struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
+    wg_transform_t handle = *(wg_transform_t *)args;
+    UINT32 magic = transform_magic( handle );
+    struct wma_transform *transform;
 
+    if (magic == MADEIRA_WG_VPROC_MAGIC)
+    {
+        struct vproc_transform *t = (struct vproc_transform *)(UINT_PTR)handle;
+        pthread_mutex_lock( &t->lock );
+        t->has_frame = FALSE;
+        pthread_mutex_unlock( &t->lock );
+        return STATUS_SUCCESS;
+    }
+    if (magic == MADEIRA_WG_RESAMP_MAGIC) return resamp_flush( (struct pcm_resamp_transform *)(UINT_PTR)handle );
+
+    transform = get_transform( handle );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     report_failures( transform );
@@ -2729,13 +4097,13 @@ static NTSTATUS wgp_seek( void *args )
     return wgp_status( mav_seek( parser->core, index, set_start, params->start_pos, set_stop, params->stop_pos ) );
 }
 
-/* A 64-bit (ARM64EC) caller has this table by default for the WMA decoder
- * (virtual_ios.c, ios_wg_64bit_enabled); its parser is refused as before
- * unless MADEIRA_WG_64BIT=1. */
+/* A 64-bit (ARM64EC) caller gets this table by default for both WMA/MFT
+ * transforms and wg_parser (Media Foundation MP4/MOV); MADEIRA_WG_64BIT=0
+ * disables it (virtual_ios.c also checks MADEIRA_WG_64BIT=0). */
 static NTSTATUS wgp_create64( void *args )
 {
     const char *e = getenv( "MADEIRA_WG_64BIT" );
-    if (!(e && e[0] == '1')) return STATUS_NOT_IMPLEMENTED;
+    if (e && e[0] == '0') return STATUS_NOT_IMPLEMENTED;
     return wgp_create( args );
 }
 

@@ -584,8 +584,10 @@ OVERLAY = {
     "eco": { "note": 'Runs guest threads at a lower iOS QoS class so the system favours efficiency and saves power; can cost speed. Class chosen by eco-qos.',"title": "Eco scheduling"},
     "eco-qos": {"title": "Eco QoS class", "kind": "choice", "note": "The QoS class guest threads run at while eco is on.",
                 "choices": [("", "Utility (default)"), ("background", "Background"), ("initiated", "User initiated")]},
-    "env.MADEIRA_WG_VIDEO": {"title": "Media: MP4 video (32-bit programs)",
-                "note": "0 limits the media parser to MP3/WAV; by default MP4 with H.264/HEVC video decodes through VideoToolbox."},
+    "env.MADEIRA_WG_64BIT": {"category": "Media", "title": "Media: 64-bit winegstreamer (WMA + MP4 + MFTs)",
+                "note": "Default on: 64-bit (ARM64EC) processes get winegstreamer's unix table (WMA/xWMA decoder, MP4/MOV wg_parser, video processor, and PCM resampler). 0 restores the stub table and disables 64-bit media playback."},
+    "env.MADEIRA_WG_VIDEO": {"category": "Media", "title": "Media: MP4 video",
+                "note": "0 limits the media parser to MP3/WAV; by default MP4 with H.264/HEVC video decodes through VideoToolbox and AAC audio decodes through AudioToolbox."},
     "env.MADEIRA_WOW_RWX_PLAIN": {"category": "Memory & JIT pool", "note": "Unset: a 32-bit window's anonymous RWX memory is plain read/write to the host once Wine Mono's libmono-2.0-x86.dll is mapped there (ml1279/ml1282). 1: in every 32-bit window. 0: never (stores go through the JIT pool's alias, and FEX's Mono bridge stays off)."},
     "env.MADEIRA_WINEMONO_BRIDGE": {"note": "FEX's Mono backpatcher bridge (ml712). On by itself for Wine Mono, 32- and 64-bit (ml1282/ml1286); for the 32-bit runtime in a guest window it also turns SMC detection off once the backpatcher is found (ml1280). 0 keeps it off."},
     "env.MADEIRA_MONO_DEFAULTS": {"category": "Wine libraries", "note": "Wine Mono, 32- and 64-bit: mscoree sets MONO_THREADS_SUSPEND=coop and adds keep-delegates to MONO_DEBUG before Mono loads, and puts the previous values back once Mono has read them (ml1282); values already set win. 0 sets nothing."},
@@ -1425,7 +1427,7 @@ def scan():
         out = subprocess.run(["git", "-C", base, "ls-files", "--"] + dirs,
                              capture_output=True, text=True).stdout.split()
         for rel in out:
-            path = os.path.normpath(os.path.join(repo, rel))
+            path = os.path.normpath(os.path.join(repo, rel)).replace(os.sep, "/")
             if not path.endswith(EXT) or any(s in path for s in SKIP):
                 continue
             try:
@@ -1497,13 +1499,13 @@ def render(opts):
 def main():
     text = render(scan())
     if "--check" in sys.argv:
-        cur = open(OUT).read() if os.path.exists(OUT) else ""
+        cur = open(OUT, encoding="utf-8").read() if os.path.exists(OUT) else ""
         if cur != text:
             print("ConfigCatalog.generated.swift is out of date: run build/tools/gen-config-catalog.py")
             return 1
         print("ConfigCatalog.generated.swift is current")
         return 0
-    open(OUT, "w").write(text)
+    open(OUT, "w", encoding="utf-8", newline="\n").write(text)
     print(f"wrote {OUT}")
     return 0
 

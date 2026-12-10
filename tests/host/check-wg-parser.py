@@ -68,12 +68,13 @@ for n in enum_names:
     if n[len("unix_"):] in x64:
         assert wow64[n].startswith("wow64_"), ("pointer-carrying entry needs a wow64 thunk", n, wow64[n])
     elif n == "unix_wg_parser_create":
-        # The 64-bit table's create is wgp_create behind MADEIRA_WG_64BIT=1 (a 64-bit caller has
-        # the table for the WMA decoder; its parser stays refused unless the switch is on).
+        # Both 32-bit and 64-bit callers enable wg_parser by default; MADEIRA_WG_64BIT=0
+        # disables the 64-bit parser (and the 64-bit winegstreamer table in virtual_ios.c).
         assert wow64[n] == "wgp_create" and native[n] == "wgp_create64", (n, native[n], wow64[n])
         create64 = glue[glue.index("static NTSTATUS wgp_create64( void *args )"):]
         create64 = create64[:create64.index("\n}\n")]
-        assert ('getenv( "MADEIRA_WG_64BIT" )' in create64 and "return STATUS_NOT_IMPLEMENTED;" in create64
+        assert ('getenv( "MADEIRA_WG_64BIT" )' in create64 and "e[0] == '0'" in create64
+                and "return STATUS_NOT_IMPLEMENTED;" in create64
                 and create64.index("return STATUS_NOT_IMPLEMENTED;") < create64.index("return wgp_create( args );")), create64
     else:
         assert wow64[n] == native[n], ("scalar-only entry should share the 64-bit entry", n)
@@ -89,6 +90,8 @@ assert "mav_configure( video, &mav_apple_video_backend, &mav_apple_audio_backend
 assert '#include "wg_parser_av_ios.c"' in glue
 csrc = core.read_text()
 assert '#define MAV_TAG "[wg-parser] ml1990 "' in csrc and "#define MAV_MAX_LOGS 64" in csrc
+assert "#define MAV_MOV_PROBESIZE" in csrc and "p->is_mov && p->fmt->probesize < MAV_MOV_PROBESIZE" in csrc
+assert "#define MADEIRA_WG_VPROC_MAGIC" in glue and "#define MADEIRA_WG_RESAMP_MAGIC" in glue
 # the Apple backend: its own TU, no Wine header, built and archived
 assert "#include \"windef.h\"" not in apple and "wine/" not in re.sub(r"/\*.*?\*/", "", apple, flags=re.S)
 assert '"$BUILD_DIR/wg_parser_apple_ios.c"' in build_sh and '"$OBJ_DIR/wg_parser_apple_ios.o"' in build_sh

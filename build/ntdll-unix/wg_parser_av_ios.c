@@ -250,6 +250,9 @@ static int mav_seek( struct mav_parser *p, unsigned int stream, int set_start, u
  * stream here; it bounds the analysis of an MP3 carrying cover art, whose
  * (undecodable) picture stream would otherwise keep the analysis reading. */
 #define MAV_PROBESIZE (256 * 1024)
+/* 4K / high-bitrate MP4 keyframes can exceed 256 KB; raise probesize once
+ * the mov demuxer is identified while leaving MP3/WAV fast. */
+#define MAV_MOV_PROBESIZE (2 * 1024 * 1024)
 /* mp3dec.c's probe gives AVPROBE_SCORE_EXTENSION / 4 to a file that starts
  * with an ID3v2 tag larger than the probe buffer; anything below that is the
  * "detected only with low score" guess that misreads other MPEG files. */
@@ -1068,6 +1071,9 @@ static int mav_connect_locked( struct mav_parser *p )
         if (type != AVMEDIA_TYPE_AUDIO && !(p->is_mov && type == AVMEDIA_TYPE_VIDEO))
             p->fmt->streams[i]->discard = AVDISCARD_ALL;
     }
+
+    if (p->is_mov && p->fmt->probesize < MAV_MOV_PROBESIZE)
+        p->fmt->probesize = MAV_MOV_PROBESIZE;
 
     if ((err = avformat_find_stream_info( p->fmt, NULL )) < 0)
         return mav_refuse( p, err == AVERROR_EXIT || err == AVERROR(EIO) ? MAV_E_IO : MAV_E_UNSUPPORTED,

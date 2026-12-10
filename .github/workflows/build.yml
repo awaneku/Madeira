@@ -262,7 +262,6 @@ jobs:
     runs-on: xcode-27
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
-      MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_REUSE: '1'
     timeout-minutes: 360
@@ -272,6 +271,8 @@ jobs:
           submodules: recursive
       - id: sdk
         run: bash tools/build/ci-input-key.sh
+      - id: ipa-key
+        run: echo "ipa=ipa-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.ipa }}-$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - id: cache-llvm
         uses: actions/cache/restore@v4
         with:
@@ -398,7 +399,7 @@ jobs:
         run: tools/build-ipa.sh
       - uses: actions/cache/save@v4
         with:
-          key: ${{ needs.plan.outputs.ipa }}
+          key: ${{ steps.ipa-key.outputs.ipa }}
           path: dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
         with:

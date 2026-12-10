@@ -31,8 +31,9 @@ for need in [wine_build / "include/config.h", wine_build / "include/mfobjects.h"
 
 # ------------------------------------------------------------------ 64-bit default
 # The binder hands 64-bit (ARM64EC) callers the real table unless MADEIRA_WG_64BIT=0, which
-# sends them to the generic stub fallback as before; 32-bit callers get the wow64 table.  A
-# 64-bit caller's parser stays refused unless MADEIRA_WG_64BIT=1 (wgp_create64).
+# sends them to the generic stub fallback as before; 32-bit callers get the wow64 table.
+# Both 32-bit and 64-bit wg_parser creation are enabled by default; MADEIRA_WG_64BIT=0
+# refuses wgp_create64 as well.
 virtual = (ntdll_unix / "virtual_ios.c").read_text()
 head = '} else if (match && strstr(match, "winegstreamer") && (wow || ios_wg_64bit_enabled())) {'
 assert virtual.count('strstr(match, "winegstreamer")') == 1, "exactly one winegstreamer branch"
@@ -46,7 +47,7 @@ assert 'getenv( "MADEIRA_WG_64BIT" )' in helper and "!(e && e[0] == '0')" in hel
 unixlib = (ntdll_unix / "winegstreamer_unixlib_ios.c").read_text()
 create64 = unixlib[unixlib.index("static NTSTATUS wgp_create64( void *args )"):]
 create64 = create64[:create64.index("\n}\n")]
-assert "e[0] == '1'" in create64 and "return STATUS_NOT_IMPLEMENTED;" in create64, create64
+assert "e[0] == '0'" in create64 and "return STATUS_NOT_IMPLEMENTED;" in create64, create64
 table64 = unixlib[unixlib.index("const unixlib_entry_t __wine_unix_call_funcs[] ="):]
 table64 = table64[:table64.index("};")]
 assert "wgp_create64,                       /* unix_wg_parser_create */" in table64, "64-bit parser create is gated"
@@ -54,7 +55,7 @@ fallback = virtual[virtual.index("using stub table"):]
 fallback = fallback[:fallback.index("ios_bind_unixlib_table")]
 assert "funcs64 = (const void *)ios_stub_unix_call_table;" in fallback
 assert "winegstreamer" not in fallback
-print("PASS: 64-bit callers get the WMA table unless MADEIRA_WG_64BIT=0, their parser only with =1; "
+print("PASS: 64-bit callers get the winegstreamer table + parser by default unless MADEIRA_WG_64BIT=0; "
       "32-bit callers get the wow64 table")
 
 # ------------------------------------------------------------------ host FFmpeg
@@ -308,11 +309,228 @@ done:
     return 0;
 }
 
+static void make_vtype( struct wg_media_type *mt, MFVIDEOFORMAT *vf, UINT32 fourcc,
+                        UINT32 w, UINT32 h, BOOL bottom_up )
+{
+    static const GUID base = { 0x00000000, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    memset( vf, 0, sizeof(*vf) );
+    vf->dwSize = sizeof(*vf);
+    vf->videoInfo.dwWidth = w;
+    vf->videoInfo.dwHeight = h;
+    vf->videoInfo.TransferMatrix = MFVideoTransferMatrix_BT601;
+    vf->videoInfo.NominalRange = MFNominalRange_16_235;
+    if (bottom_up) vf->videoInfo.VideoFlags |= MFVideoFlag_BottomUpLinearRep;
+    vf->guidFormat = base;
+    vf->guidFormat.Data1 = fourcc;
+    memset( mt, 0, sizeof(*mt) );
+    mt->major = madeira_MFMediaType_Video;
+    mt->format_size = sizeof(*vf);
+    mt->u.video = vf;
+}
+
+static void test_vproc( void )
+{
+    const char *name = "vproc";
+    struct wg_transform_create_params create;
+    struct wg_transform_push_data_params push;
+    struct wg_transform_read_data_params read;
+    struct wg_transform_get_output_type_params got;
+    struct wg_sample sample;
+    MFVIDEOFORMAT inv, outv, outv2;
+    BYTE nv12[6 * 4], argb[4 * 4 * 4], abgr[4 * 4 * 4], i420[6 * 4], rgb24[4 * 4 * 3], scaled[4 * 2 * 4];
+    BYTE *big_nv12, *yuy2 = NULL;
+
+    create.transform = 0;
+
+    /* 1. Reject compressed H.264 transform */
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'H', '2', '6', '4' ), 16, 16, FALSE );
+    make_vtype( &create.output_type, &outv, 22, 16, 16, FALSE );
+    CHECK( wma_transform_create( &create ) == STATUS_NOT_SUPPORTED, "H264 transform must be refused" );
+
+    /* 2. video_processor_create / color_convert_create self-check: I420 -> NV12 1920x1080 */
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'I', '4', '2', '0' ), 1920, 1080, FALSE );
+    make_vtype( &create.output_type, &outv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 1920, 1080, FALSE );
+    CHECK( !wma_transform_create( &create ) && create.transform, "I420->NV12 create failed" );
+    memset( &got, 0, sizeof(got) );
+    got.transform = create.transform;
+    CHECK( wma_transform_get_output_type( &got ) == STATUS_BUFFER_TOO_SMALL && got.media_type.format_size == sizeof(outv2), "get_output_type size" );
+    got.media_type.u.video = &outv2;
+    CHECK( !wma_transform_get_output_type( &got ) && outv2.videoInfo.dwWidth == 1920, "get_output_type copy" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    /* 3. NV12 -> ARGB32 (21) with 2D DXGI stride (32 bytes/row for 4px width), back-pressure & need-more-input */
+    big_nv12 = nv12;
+    memset( big_nv12, 235, 16 );
+    memset( big_nv12 + 16, 128, 8 );
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 4, 4, FALSE );
+    make_vtype( &create.output_type, &outv, 21, 4, 4, FALSE );
+    CHECK( !wma_transform_create( &create ), "NV12->ARGB32 create failed" );
+
+    memset( &sample, 0, sizeof(sample) );
+    sample.max_size = sizeof(argb);
+    sample.data = (UINT64)(UINT_PTR)argb;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == MF_E_TRANSFORM_NEED_MORE_INPUT, "expected NEED_MORE_INPUT" );
+
+    memset( &sample, 0, sizeof(sample) );
+    sample.size = sizeof(nv12);
+    sample.data = (UINT64)(UINT_PTR)nv12;
+    sample.pts = 123456; sample.duration = 333333; sample.flags = WG_SAMPLE_FLAG_HAS_PTS | WG_SAMPLE_FLAG_HAS_DURATION;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "NV12 push failed" );
+    CHECK( !wma_transform_push_data( &push ) && push.result == MF_E_NOTACCEPTING, "expected NOTACCEPTING" );
+
+    memset( abgr, 0x55, sizeof(abgr) );
+    memset( &sample, 0, sizeof(sample) );
+    sample.max_size = 32 * 4;
+    sample.stride = 32;   /* pitched 2D DXGI surface */
+    yuy2 = calloc( 1, 32 * 4 );
+    sample.data = (UINT64)(UINT_PTR)yuy2;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK, "NV12->ARGB32 2D read failed" );
+    CHECK( sample.size == 128 && sample.pts == 123456 && sample.duration == 333333, "2D stride size/pts mismatch" );
+    CHECK( yuy2[0] > 245 && yuy2[1] > 245 && yuy2[2] > 245 && yuy2[3] == 255, "white pixel expected" );
+    CHECK( yuy2[16] == 0, "padding beyond width must remain untouched" );
+    free( yuy2 );
+    yuy2 = NULL;
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    /* 4. NV12 -> ABGR32 (32) bottom-up + RGB24 (20) + NV12 -> I420 -> scale 4x4->2x2 */
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 4, 4, FALSE );
+    make_vtype( &create.output_type, &outv, 32, 4, 4, TRUE );
+    nv12[0] = 16; nv12[12] = 235; /* top row black, bottom row white */
+    CHECK( !wma_transform_create( &create ), "NV12->ABGR32 bottom-up create failed" );
+    memset( &sample, 0, sizeof(sample) ); sample.size = sizeof(nv12); sample.data = (UINT64)(UINT_PTR)nv12;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "push" );
+    memset( &sample, 0, sizeof(sample) ); sample.max_size = sizeof(abgr); sample.data = (UINT64)(UINT_PTR)abgr;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK, "read" );
+    CHECK( abgr[0] > 240 && abgr[3 * 16] < 15, "bottom-up flip mismatch" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 4, 4, FALSE );
+    make_vtype( &create.output_type, &outv, MADEIRA_FOURCC( 'I', '4', '2', '0' ), 4, 4, FALSE );
+    CHECK( !wma_transform_create( &create ), "NV12->I420 create failed" );
+    memset( &sample, 0, sizeof(sample) ); sample.size = sizeof(nv12); sample.data = (UINT64)(UINT_PTR)nv12;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "push" );
+    memset( &sample, 0, sizeof(sample) ); sample.max_size = sizeof(i420); sample.data = (UINT64)(UINT_PTR)i420;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK && sample.size == sizeof(i420), "I420 read" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 4, 4, FALSE );
+    make_vtype( &create.output_type, &outv, 22, 2, 2, FALSE );
+    CHECK( !wma_transform_create( &create ), "NV12 4x4->RGB32 2x2 create failed" );
+    memset( &sample, 0, sizeof(sample) ); sample.size = sizeof(nv12); sample.data = (UINT64)(UINT_PTR)nv12;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "push" );
+    memset( &sample, 0, sizeof(sample) ); sample.max_size = sizeof(scaled); sample.data = (UINT64)(UINT_PTR)scaled;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK && sample.size == 16, "scaled read" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    memset( &create, 0, sizeof(create) );
+    make_vtype( &create.input_type, &inv, MADEIRA_FOURCC( 'N', 'V', '1', '2' ), 4, 4, FALSE );
+    make_vtype( &create.output_type, &outv, 20, 4, 4, FALSE );
+    CHECK( !wma_transform_create( &create ), "NV12->RGB24 create failed" );
+    memset( &sample, 0, sizeof(sample) ); sample.size = sizeof(nv12); sample.data = (UINT64)(UINT_PTR)nv12;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "push" );
+    memset( &sample, 0, sizeof(sample) ); sample.max_size = sizeof(rgb24); sample.data = (UINT64)(UINT_PTR)rgb24;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK && sample.size == sizeof(rgb24), "rgb24 read" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    printf( "PASS vproc: I420->NV12, NV12->ARGB32 (2D DXGI stride), ABGR32 bottom-up, RGB24, scaling, H264 refusal\n" );
+done:
+    if (create.transform) wma_transform_destroy( &create.transform );
+    free( yuy2 );
+}
+
+static void test_resamp( void )
+{
+    const char *name = "resamp";
+    struct wg_transform_create_params create;
+    struct wg_transform_push_data_params push;
+    struct wg_transform_read_data_params read;
+    struct wg_transform_get_status_params st;
+    struct wg_sample sample;
+    WAVEFORMATEX inw, outw;
+    float inbuf[480 * 2];
+    int16_t outbuf[1024 * 2];
+    size_t got_bytes = 0;
+    int i;
+
+    create.transform = 0;
+
+    /* 1. Reject compressed AAC as transform */
+    memset( &create, 0, sizeof(create) );
+    memset( &inw, 0, sizeof(inw) );
+    memset( &outw, 0, sizeof(outw) );
+    inw.wFormatTag = WAVE_FORMAT_MPEG_HEAAC; inw.nChannels = 2; inw.nSamplesPerSec = 48000; inw.wBitsPerSample = 16; inw.nBlockAlign = 4;
+    outw.wFormatTag = WAVE_FORMAT_PCM; outw.nChannels = 2; outw.nSamplesPerSec = 48000; outw.wBitsPerSample = 16; outw.nBlockAlign = 4;
+    create.input_type.major = madeira_MFMediaType_Audio; create.input_type.format_size = sizeof(inw); create.input_type.u.audio = &inw;
+    create.output_type.major = madeira_MFMediaType_Audio; create.output_type.format_size = sizeof(outw); create.output_type.u.audio = &outw;
+    CHECK( wma_transform_create( &create ) == STATUS_NOT_SUPPORTED, "AAC transform must be refused" );
+
+    /* 2. Resample 48000Hz F32 stereo -> 44100Hz S16 stereo */
+    inw.wFormatTag = WAVE_FORMAT_IEEE_FLOAT; inw.nChannels = 2; inw.nSamplesPerSec = 48000; inw.wBitsPerSample = 32;
+    inw.nBlockAlign = 8; inw.nAvgBytesPerSec = 48000 * 8;
+    outw.wFormatTag = WAVE_FORMAT_PCM; outw.nChannels = 2; outw.nSamplesPerSec = 44100; outw.wBitsPerSample = 16;
+    outw.nBlockAlign = 4; outw.nAvgBytesPerSec = 44100 * 4;
+    create.transform = 0;
+    CHECK( !wma_transform_create( &create ) && create.transform, "F32->S16 resampler create failed" );
+
+    for (i = 0; i < 480; i++)
+    {
+        float v = 0.5f * (float)sin( 2.0 * 3.14159265 * 440.0 * i / 48000.0 );
+        inbuf[i * 2] = v; inbuf[i * 2 + 1] = v;
+    }
+    st.transform = create.transform;
+    CHECK( !wma_transform_get_status( &st ) && st.accepts_input, "resamp accepts_input" );
+    memset( &sample, 0, sizeof(sample) );
+    sample.size = sizeof(inbuf); sample.data = (UINT64)(UINT_PTR)inbuf;
+    sample.pts = 1000; sample.flags = WG_SAMPLE_FLAG_HAS_PTS;
+    push.transform = create.transform; push.sample = &sample;
+    CHECK( !wma_transform_push_data( &push ) && push.result == S_OK, "resamp push failed" );
+    CHECK( !wma_transform_drain( &create.transform ), "resamp drain failed" );
+    memset( &sample, 0, sizeof(sample) );
+    sample.max_size = sizeof(outbuf); sample.data = (UINT64)(UINT_PTR)outbuf;
+    read.transform = create.transform; read.sample = &sample;
+    CHECK( !wma_transform_read_data( &read ) && read.result == S_OK, "resamp read failed" );
+    got_bytes = sample.size;
+    CHECK( got_bytes > 1600 && (got_bytes % 4) == 0 && sample.pts == 1000, "unexpected resampled output" );
+    CHECK( !wma_transform_flush( &create.transform ), "resamp flush failed" );
+    wma_transform_destroy( &create.transform );
+    create.transform = 0;
+
+    printf( "PASS resamp: 48000Hz F32 -> 44100Hz S16 (%zu bytes), drain, flush, AAC refusal\n", got_bytes );
+done:
+    if (create.transform) wma_transform_destroy( &create.transform );
+}
+
 int main( int argc, char **argv )
 {
     static const int rates[] = { 22050, 32000, 44100 };
     char name[128];
     int r, ch, v, f;
+
+    test_vproc();
+    test_resamp();
 
     for (v = 1; v <= 2; v++)
         for (r = 0; r < 3; r++)

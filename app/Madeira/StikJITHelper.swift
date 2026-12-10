@@ -532,6 +532,29 @@ enum StikJITHelper {
         // pool would have had, for the check after the request.
         var pairA: (base: vm_address_t, size: vm_address_t)? = nil
         var pairSingle = 0
+        if !skipWindow && !windowHeld {
+            // ml1034 failed because an existing mapping already sits inside
+            // [exeWinBase, exeWinBase+exeWinSize), leaving free sub-ranges around it
+            // (e.g. [0x147800000, 0x148000000) above an OS region at 0x143d00000).
+            // Plug those free gaps BEFORE releasing earlyPoolBase so it cannot
+            // coalesce downward into the window and first-fit cannot pick an
+            // overlapping base.
+            var guardedBytes: vm_size_t = 0
+            for gap in freeRuns(exeWinBase, exeWinBase + exeWinSize, minSize: 0x4000) {
+                var a = gap.base
+                let kr = vm_allocate(mach_task_self_, &a, vm_size_t(gap.size), 0 /* VM_FLAGS_FIXED */)
+                if kr == KERN_SUCCESS && a == gap.base {
+                    plugs.append((a, vm_size_t(gap.size)))
+                    guardedBytes += vm_size_t(gap.size)
+                } else if kr == KERN_SUCCESS {
+                    vm_deallocate(mach_task_self_, a, vm_size_t(gap.size))
+                }
+            }
+            if guardedBytes > 0 {
+                LogStore.shared.log(String(format: "ml1034: guarded %luMB of free gaps inside [0x%lx,0x%lx) while placing the pool",
+                                           Int(guardedBytes >> 20), Int(exeWinBase), Int(exeWinBase + exeWinSize)))
+            }
+        }
         let earlyPoolBase = vm_address_t(madeira_early_pool_base)
         let earlyPoolSize = vm_address_t(madeira_early_pool_size)
         if earlyPoolBase != 0 && earlyPoolReleased {
@@ -604,8 +627,12 @@ enum StikJITHelper {
                 prevEnd = max(prevEnd, addr + vm_address_t(rsize))
                 addr = prevEnd
             }
+            if !skipWindow {
+                holes = clipExeWindow(holes, window: (exeWinBase, exeWinSize), minSize: 64 << 20)
+            }
             let desc = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
-            LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) with the window held: "
+            let winState = skipWindow ? "without an executable window" : (windowHeld ? "with the window held" : "with the window guarded")
+            LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) \(winState): "
                 + (desc.isEmpty ? "NONE" : desc))
             let largest = holes.map { $0.size }.max() ?? 0
             // madeira-bcd pool-pair (pool-split only): two runs ABOVE the window, split
@@ -1285,6 +1312,27 @@ enum StikJITHelper {
             request = (wanted + granule - 1) & ~(granule - 1)
         }
         return min(available & ~(granule - 1), request)
+    }
+
+    /// Removes any portion of a free run overlapping `window` so hole sizing
+    /// never counts unguarded sub-ranges inside the executable window.
+    static func clipExeWindow(_ holes: [(base: vm_address_t, size: vm_address_t)],
+                              window: (base: vm_address_t, size: vm_address_t),
+                              minSize: vm_address_t) -> [(base: vm_address_t, size: vm_address_t)] {
+        let winLo = window.base
+        let winHi = window.base + window.size
+        var out: [(base: vm_address_t, size: vm_address_t)] = []
+        for h in holes {
+            let lo = h.base
+            let hi = h.base + h.size
+            if hi <= winLo || lo >= winHi {
+                if h.size >= minSize { out.append(h) }
+            } else {
+                if lo < winLo && winLo - lo >= minSize { out.append((lo, winLo - lo)) }
+                if hi > winHi && hi - winHi >= minSize { out.append((winHi, hi - winHi)) }
+            }
+        }
+        return out
     }
 
     /// madeira-bcd split pool: the free runs of at least `minSize` in [lo, hi).

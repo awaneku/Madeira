@@ -2,7 +2,7 @@
 set -euo pipefail
 xcode=$(xcodebuild -version)
 sdk=$(xcrun --sdk iphoneos --show-sdk-version)
-compiler=$(xcrun clang --version)
+compiler=$(xcrun clang --version | sed 's/^Target: \([^-]*-apple-darwin\)[0-9.]*/Target: \1/')
 sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
 macos_sdk=$(xcrun --sdk macosx --show-sdk-version)
 macos_sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
@@ -20,6 +20,7 @@ if [[ -n "${MADEIRA_PLANNED_SDK:-}" && "$key" != "$MADEIRA_PLANNED_SDK" ]]; then
   exit 1
 fi
 if [[ -n "${MADEIRA_PLANNED_IPA:-}" && "$ipa" != "$MADEIRA_PLANNED_IPA" ]]; then
+  printf '%s\n' "$rustc" >&2
   echo "ERROR: this runner's app build inputs differ from the planned IPA key" >&2
   exit 1
 fi

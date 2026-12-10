@@ -459,7 +459,7 @@ static void *at_open( int codec, const uint8_t *extradata, uint32_t extradata_si
         snprintf( why, why_size, "codec %d is not an AudioToolbox codec here", codec );
         return NULL;
     }
-    if (!extradata || extradata_size < 2 || extradata_size > 64)
+    if (!extradata || extradata_size < 2 || extradata_size > 256)
     {
         snprintf( why, why_size, "AAC without a usable AudioSpecificConfig (%u bytes)", extradata_size );
         return NULL;

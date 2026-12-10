@@ -58,6 +58,14 @@ with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
     assert first == fingerprint()
     assert first == fingerprint({'JOBS': '3'})
     assert first == fingerprint({'ImageVersion': 'different fleet image'}), 'runner rollout metadata is not an SDK change'
+    clang.write_text('Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\n')
+    darwin0 = fingerprint()
+    clang.write_text('Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.2.0\nThread model: posix\n')
+    assert fingerprint() == darwin0, 'Darwin kernel point release in clang Target must not invalidate the SDK key'
+    clang.write_text('Apple clang version 21.0.0 (clang-2100.3.34.3)\nTarget: arm64-apple-darwin27.2.0\nThread model: posix\n')
+    changed_clang = fingerprint()
+    assert {name for name in darwin0 if darwin0[name] != changed_clang[name]} == {'key', 'rust', 'graphics', 'ipa'}
+    clang.write_text('clang-test\n')
     sdk.write_text('27.2\n')
     assert first != fingerprint()
     sdk.write_text('27.1\n')

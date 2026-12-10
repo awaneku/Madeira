@@ -4553,7 +4553,7 @@ struct LibraryDetail: View {
                             Button("Paste from Clipboard") { readSetup { try GameSetup(text: UIPasteboard.general.string ?? "") } }
                         }
                     Button("Copy Settings", systemImage: "doc.on.doc") {
-                        let configText = entry.config ?? ""
+                        let configText = bcd.configText
                         UIPasteboard.general.string = configText.isEmpty ? "# Default configuration" : configText
                     }
                     // ClaudeHelp.swift: the fixes guide, the logs and this game's config to a chat.
@@ -5174,6 +5174,17 @@ struct RuntimeMemorySyncSettings: View {
         }
     }
 
+    private func reload() {
+        poolMB = Self.intKey("pool")
+        vramMB = Self.intKey("vram-mb")
+        swapMB = Self.intKey("swap-mb")
+        donorPoolMB = Self.intKey("donor-pool-mb")
+        coverage = Self.currentCoverage()
+        wow64 = MadeiraConfig.get("swap-wow64") ?? ""
+        engine = SyncEngine.current
+        eco = MadeiraConfig.bool("eco", default: false)
+    }
+
     var body: some View {
         Section {
             mbPicker(L("JIT pool"), key: "pool", value: $poolMB, choices: Self.poolChoices,
@@ -5233,11 +5244,8 @@ struct RuntimeMemorySyncSettings: View {
                 if changed { Text("Restart Madeira (close it from the app switcher) for these changes to apply.").foregroundStyle(.orange) }
             }
         }
-        .onChange(of: refresh) { _, _ in
-            poolMB = Self.intKey("pool"); vramMB = Self.intKey("vram-mb"); swapMB = Self.intKey("swap-mb"); donorPoolMB = Self.intKey("donor-pool-mb")
-            coverage = Self.currentCoverage(); wow64 = MadeiraConfig.get("swap-wow64") ?? ""; engine = SyncEngine.current
-            eco = MadeiraConfig.bool("eco", default: false)
-        }
+        .onAppear { reload() }
+        .onChange(of: refresh) { _, _ in reload() }
     }
 }
 
