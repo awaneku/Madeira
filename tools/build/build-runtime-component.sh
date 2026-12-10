@@ -49,7 +49,7 @@ else
     GLSLANG_DIR="$ROOT/toolchains/host-tools/glslang-16.7.0"
     GLSLANG_URL="https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip"
     GLSLANG_SHA256="3836a71b3061ae97774564322bf02076d09aa1442cfad8ca304e50c31380ecfd"
-    GLSLANG_BIN="$(find "$GLSLANG_DIR" -type f -name glslangValidator 2>/dev/null | head -n1 || true)"
+    GLSLANG_BIN="$(find "$GLSLANG_DIR" \( -type f -o -type l \) -name glslangValidator 2>/dev/null | head -n1 || true)"
     if [ -z "$GLSLANG_BIN" ]; then
       mkdir -p "$ROOT/toolchains/host-tools" "$GLSLANG_DIR"
       GLSLANG_ZIP="$ROOT/toolchains/host-tools/glslang-16.7.0-macos-universal-release.zip"
@@ -59,11 +59,13 @@ else
         echo "glslang archive checksum mismatch" >&2; exit 1
       }
       unzip -oq "$GLSLANG_ZIP" -d "$GLSLANG_DIR"
-      GLSLANG_BIN="$(find "$GLSLANG_DIR" -type f -name glslangValidator | head -n1)"
+      GLSLANG_BIN="$(find "$GLSLANG_DIR" \( -type f -o -type l \) -name glslangValidator | head -n1)"
       [ -n "$GLSLANG_BIN" ] || { echo "glslangValidator missing from archive" >&2; exit 1; }
     fi
+    GLSLANG_DIR_BIN="$(dirname "$GLSLANG_BIN")"
+    [ -f "$GLSLANG_DIR_BIN/glslang" ] && chmod +x "$GLSLANG_DIR_BIN/glslang"
     chmod +x "$GLSLANG_BIN"
-    export PATH="$(dirname "$GLSLANG_BIN"):$PATH"
+    export PATH="$GLSLANG_DIR_BIN:$PATH"
   fi
 fi
 if brew --prefix bison >/dev/null 2>&1; then

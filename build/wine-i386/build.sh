@@ -150,10 +150,16 @@ cpu_family = 'x86'
 cpu = 'i686'
 endian = 'little'
 EOF
+    N="$B/dxmt-native-osx.txt"
+    cat > "$N" <<EOF
+[binaries]
+c = '/usr/bin/clang'
+cpp = '/usr/bin/clang++'
+EOF
     cd "$D"
     if [ ! -f build-pe-i386/build.ninja ]; then
         SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
-        meson setup --cross-file "$X" --native-file build-osx.txt --buildtype release \
+        meson setup --cross-file "$X" --native-file "$N" --buildtype release \
             -Dwine_build_path="$B" -Dwine_builtin_dll=true build-pe-i386
     fi
     SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile -C build-pe-i386

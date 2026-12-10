@@ -17,7 +17,10 @@ if [[ ! -f "$WINE/build-macos/Makefile" ]]; then
   (
     cd "$WINE/build-macos"
     ../configure --enable-archs=aarch64 --disable-tests --without-x \
-      --without-freetype --without-gnutls --enable-winegstreamer
+      --without-freetype --without-gnutls --enable-winegstreamer \
+      enable_conhost=yes enable_plugplay=yes enable_rpcss=yes enable_services=yes \
+      enable_spoolsv=yes enable_termsv=yes enable_wineboot=yes \
+      enable_winemenubuilder=yes enable_wuauserv=yes
   )
 fi
 
@@ -35,7 +38,10 @@ if [[ ! -f "$WINE/build-arm64ec/Makefile" ]]; then
   (
     cd "$WINE/build-arm64ec"
     ../configure --enable-archs=arm64ec --without-x --disable-tests \
-      --without-freetype --without-gnutls --enable-winegstreamer
+      --without-freetype --without-gnutls --enable-winegstreamer \
+      enable_conhost=yes enable_plugplay=yes enable_rpcss=yes enable_services=yes \
+      enable_spoolsv=yes enable_termsv=yes enable_wineboot=yes \
+      enable_winemenubuilder=yes enable_wuauserv=yes
   )
 fi
 
