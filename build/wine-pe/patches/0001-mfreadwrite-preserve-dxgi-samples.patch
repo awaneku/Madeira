@@ -10,20 +10,13 @@ diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
 index 68b90357928..030ad745831 100644
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
-@@ -31,6 +31,7 @@
- #include "mfidl.h"
- #include "mfreadwrite.h"
- #include "d3d9.h"
-+#include "evr.h"
- #include "initguid.h"
- #include "dxva2api.h"
- 
-@@ -1219,6 +1220,42 @@ static struct stream_response * media_stream_detach_response(struct source_reade
+@@ -1219,6 +1219,43 @@ static struct stream_response * media_stream_detach_response(struct source_reade
      return response;
  }
  
 +static BOOL sample_has_dx_surface(IMFSample *sample, BOOL is_dxgi)
 +{
++    static const GUID mr_buffer_service = {0xa562248c, 0x9ac6, 0x4ffc, {0x9f, 0xba, 0x3a, 0xf8, 0xf8, 0xad, 0x1a, 0x4d}};
 +    IMFMediaBuffer *buffer;
 +    BOOL result = FALSE;
 +
@@ -45,7 +38,7 @@ index 68b90357928..030ad745831 100644
 +        if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMFGetService, (void **)&gs)))
 +        {
 +            IUnknown *surface;
-+            if (SUCCEEDED(IMFGetService_GetService(gs, &MR_BUFFER_SERVICE, &IID_IUnknown, (void **)&surface)))
++            if (SUCCEEDED(IMFGetService_GetService(gs, &mr_buffer_service, &IID_IUnknown, (void **)&surface)))
 +            {
 +                IUnknown_Release(surface);
 +                result = TRUE;

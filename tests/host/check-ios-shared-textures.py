@@ -61,6 +61,7 @@ wp_apply = wine_patches / "apply.sh"
 assert wp1.is_file() and wp2.is_file() and wp_apply.is_file(), "missing wine-pe patches"
 wp1_text = wp1.read_text(encoding="utf-8")
 assert "sample_has_dx_surface" in wp1_text and "IID_IMFDXGIBuffer" in wp1_text
+assert "&MR_BUFFER_SERVICE" not in wp1_text
 assert "MF_SOURCE_READER_D3D11_BIND_FLAGS" in wp1_text
 wp2_text = wp2.read_text(encoding="utf-8")
 assert "MFT_MESSAGE_COMMAND_FLUSH" in wp2_text and "wg_transform_flush" in wp2_text
