@@ -1,0 +1,814 @@
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 2f5dcd00..974fee42 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -17,6 +17,7 @@ struct DeferredContextInternalState {
+   using device_mutex_t = null_mutex;
+   CommandQueue &cmd_queue;
+   Com<MTLD3D11CommandList> current_cmdlist;
++  bool has_shared_write = false;
+   std::unordered_map<DynamicBuffer *, DynamicBufferAllocation> current_dynamic_buffer_allocations;
+   std::unordered_map<DynamicLinearTexture *, std::pair<TextureAllocation *, uint32_t>> current_dynamic_texture_allocations;
+   std::unordered_map<void *, std::pair<Com<IMTLD3DOcclusionQuery>, uint32_t>> building_visibility_queries;
+@@ -382,6 +383,8 @@ public:
+ 
+     ctx_state.current_cmdlist->promote_flush = promote_flush;
+     promote_flush = false;
++    ctx_state.current_cmdlist->has_shared_write = ctx_state.has_shared_write;
++    ctx_state.has_shared_write = false;
+ 
+     for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
+       End(building_query.first.ptr());
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 0635a0d2..1d4c3ab0 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -12,6 +12,7 @@ struct ContextInternalState {
+   using device_mutex_t = d3d11_device_mutex;
+   CommandQueue &cmd_queue;
+   bool has_dirty_op_since_last_event = false;
++  bool has_shared_write = false;
+ };
+ 
+ 
+@@ -510,13 +511,22 @@ public:
+   void
+   STDMETHODCALLTYPE
+   Flush() override {
+-    std::lock_guard<d3d11_device_mutex> lock(mutex);
++    uint64_t wait_seq = 0;
++    {
++      std::lock_guard<d3d11_device_mutex> lock(mutex);
+ 
+-    if (!ctx_state.has_dirty_op_since_last_event && !promote_flush) {
+-      return;
++      bool has_shared = ctx_state.has_shared_write;
++      if (!ctx_state.has_dirty_op_since_last_event && !promote_flush && !has_shared) {
++        return;
++      }
++      if (has_shared)
++        wait_seq = cmd_queue.CurrentSeqId();
++      promote_flush = true;
++      InvalidateCurrentPass();
++      ctx_state.has_shared_write = false;
+     }
+-    promote_flush = true;
+-    InvalidateCurrentPass();
++    if (wait_seq)
++      cmd_queue.WaitCPUFence(wait_seq);
+   }
+ 
+   void PrepareFlush() override {
+@@ -535,6 +545,8 @@ public:
+     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
+ 
+     promote_flush = cmdlist->promote_flush;
++    if (cmdlist->has_shared_write)
++      ctx_state.has_shared_write = true;
+ 
+     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
+     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
+@@ -595,9 +607,14 @@ public:
+ 
+   virtual void
+   WaitUntilGPUIdle() override {
+-    uint64_t seq = cmd_queue.CurrentSeqId();
+-    if(!InvalidateCurrentPass())
+-      Commit();
++    uint64_t seq;
++    {
++      std::lock_guard<d3d11_device_mutex> lock(mutex);
++      seq = cmd_queue.CurrentSeqId();
++      if (!InvalidateCurrentPass())
++        Commit();
++      ctx_state.has_shared_write = false;
++    }
+     cmd_queue.WaitCPUFence(seq);
+   };
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 7257ecf6..271c7c3a 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4123,6 +4123,7 @@ public:
+                           dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+ 
+           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++          const bool dst_shared = dst->isShared();
+           auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);
+           decoded_buffer.updateContents(decoded_offset, dec.get(), dec_slice);
+           EmitOP([dst_ = std::move(dst), decoded_buffer, decoded_offset, dec_pitch,
+@@ -4142,10 +4143,13 @@ public:
+             c.origin = cmd.DstOrigin;
+           });
+           g_cp_bc_stg_decoded.fetch_add(1, std::memory_order_relaxed);
++          if (dst_shared)
++            NoteSharedWrite(true);
+           return;
+         }
+ 
+         // copy from staging to default
++        const bool dst_shared = dst->isShared();
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         UseCopySource(staging_src);
+         EmitOP([dst_ = std::move(dst), src_ =std::move(staging_src),
+@@ -4172,8 +4176,11 @@ public:
+           cmd_cptex.level = cmd.Dst.MipLevel;
+           cmd_cptex.origin = cmd.DstOrigin;
+         });
++        if (dst_shared)
++          NoteSharedWrite(true);
+       } else if (auto src = GetTexture(cmd.pSrc)) {
+         // on-device copy
++        const bool dst_shared = dst->isShared();
+         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+           auto src_format = src_->pixelFormat();
+@@ -4231,6 +4238,8 @@ public:
+           cmd_cptex.dst_level = cmd.Dst.MipLevel;
+           cmd_cptex.dst_origin = cmd.DstOrigin;
+         });
++        if (dst_shared)
++          NoteSharedWrite(false);
+       } else {
+         UNREACHABLE
+       }
+@@ -4600,6 +4609,7 @@ public:
+         dst->noteLevelWritten(refill_level);   /* ml1256 */
+       }
+       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++      const bool dst_shared = dst->isShared();
+       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
+             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
+         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+@@ -4615,6 +4625,8 @@ public:
+         cmd_cptex.level = cmd.Dst.MipLevel;
+         cmd_cptex.origin = cmd.DstOrigin;
+       });
++      if (dst_shared)
++        NoteSharedWrite(false);
+ 
+       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
+        * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
+@@ -4664,6 +4676,7 @@ public:
+       }
+ 
+       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++      const bool dst_shared = dst->isShared();
+       EmitOP([=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+         auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), DXMT_ENCODER_RESOURCE_ACESS_READ);
+         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
+@@ -4679,6 +4692,8 @@ public:
+         cmd_cptex.level = cmd.Dst.MipLevel;
+         cmd_cptex.origin = cmd.DstOrigin;
+       });
++      if (dst_shared)
++        NoteSharedWrite(false);
+     }
+   }
+ 
+@@ -4688,6 +4703,15 @@ public:
+ 
+   bool promote_flush = false;
+ 
++  void
++  NoteSharedWrite(bool flush_now) {
++    ctx_state.has_shared_write = true;
++    if constexpr (!requires(ContextInternalState &s) { s.current_cmdlist; }) {
++      if (flush_now)
++        Flush();
++    }
++  }
++
+   /**
+   Render pass can be invalidated by reasons:
+   - render target changes (including depth stencil)
+@@ -4778,11 +4802,14 @@ public:
+     InvalidateCurrentPass();
+     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
+     auto &props = pRenderTargetView->description();
++    const bool dst_shared = pRenderTargetView->texture() && pRenderTargetView->texture()->isShared();
+ 
+     EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
+           clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
+       enc.clearColor(forward_rc(texture), view, array_length, clear_color);
+     });
++    if (dst_shared)
++      NoteSharedWrite(false);
+   }
+ 
+   void
+@@ -4860,6 +4887,8 @@ public:
+         auto &rtv = state_.OutputMerger.RTVs[i];
+         if (rtv) {
+           auto props = rtv->description();
++          if (rtv->texture() && rtv->texture()->isShared())
++            NoteSharedWrite(false);
+           rtvs[i] = {rtv->texture(), rtv->viewId(), i, props.DepthPlane, rtv->pixelFormat()};
+           D3D11_ASSERT(rtv->pixelFormat() != WMTPixelFormatInvalid);
+           effective_render_target++;
+@@ -5909,6 +5938,7 @@ public:
+       cpu_command_allocator.free_blocks(~0uLL);
+ 
+     promote_flush = false;
++    has_shared_write = false;
+   };
+ 
+   HRESULT
+@@ -5979,6 +6009,7 @@ public:
+ #pragma endregion
+ 
+   bool promote_flush = false;
++  bool has_shared_write = false;
+ 
+   std::vector<used_dynamic_buffer> used_dynamic_buffers;
+   std::vector<used_dynamic_lineartexture> used_dynamic_lineartextures;
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index dfc927b4..5ee3635e 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -12,11 +12,153 @@
+ #include "util_env.hpp"
+ #include "util_madeira_switch.hpp"
+ #include "winemetal.h"
++#include "thread.hpp"
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
++#include <memory>
++#include <string>
++#include <unordered_map>
+ 
+ namespace dxmt {
+ 
++struct SharedKeyedMutexState {
++  dxmt::mutex mutex;
++  dxmt::condition_variable cv;
++  bool owned = false;
++  bool abandoned = false;
++  uint64_t key = 0;
++};
++
++static inline std::shared_ptr<SharedKeyedMutexState>
++GetOrCreateKeyedMutexState(const char *mach_port_name) {
++  static dxmt::mutex s_map_mutex;
++  static std::unordered_map<std::string, std::weak_ptr<SharedKeyedMutexState>> s_map;
++  if (!mach_port_name || !mach_port_name[0])
++    return nullptr;
++  std::lock_guard<dxmt::mutex> lock(s_map_mutex);
++  std::string key(mach_port_name);
++  auto &weak = s_map[key];
++  auto state = weak.lock();
++  if (!state) {
++    state = std::make_shared<SharedKeyedMutexState>();
++    weak = state;
++  }
++  return state;
++}
++
++class MTLDXGIKeyedMutex final : public IDXGIKeyedMutex {
++public:
++  MTLDXGIKeyedMutex(
++      IUnknown *outer, MTLD3D11Device *device, std::shared_ptr<SharedKeyedMutexState> state
++  ) :
++      outer_(outer),
++      device_(device),
++      state_(std::move(state)) {}
++
++  ~MTLDXGIKeyedMutex() {
++    if (local_owned_ && state_) {
++      std::lock_guard<dxmt::mutex> lock(state_->mutex);
++      if (state_->owned) {
++        state_->owned = false;
++        state_->abandoned = true;
++        state_->cv.notify_all();
++      }
++      local_owned_ = false;
++    }
++  }
++
++  ULONG STDMETHODCALLTYPE AddRef() override { return outer_->AddRef(); }
++
++  ULONG STDMETHODCALLTYPE Release() override { return outer_->Release(); }
++
++  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
++    return outer_->QueryInterface(riid, ppvObject);
++  }
++
++  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID Name, UINT DataSize, const void *pData) override {
++    Com<IDXGIResource> res;
++    if (SUCCEEDED(outer_->QueryInterface(IID_PPV_ARGS(&res))))
++      return res->SetPrivateData(Name, DataSize, pData);
++    return E_FAIL;
++  }
++
++  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID Name, const IUnknown *pUnknown) override {
++    Com<IDXGIResource> res;
++    if (SUCCEEDED(outer_->QueryInterface(IID_PPV_ARGS(&res))))
++      return res->SetPrivateDataInterface(Name, pUnknown);
++    return E_FAIL;
++  }
++
++  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID Name, UINT *pDataSize, void *pData) override {
++    Com<IDXGIResource> res;
++    if (SUCCEEDED(outer_->QueryInterface(IID_PPV_ARGS(&res))))
++      return res->GetPrivateData(Name, pDataSize, pData);
++    return E_FAIL;
++  }
++
++  HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **ppParent) override {
++    return GetDevice(riid, ppParent);
++  }
++
++  HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppDevice) override {
++    return device_->QueryInterface(riid, ppDevice);
++  }
++
++  HRESULT STDMETHODCALLTYPE AcquireSync(UINT64 Key, DWORD dwMilliseconds) override {
++    if (!state_)
++      return E_FAIL;
++    std::unique_lock<dxmt::mutex> lock(state_->mutex);
++    auto ready = [&]() { return state_->abandoned || (!state_->owned && state_->key == Key); };
++    if (!ready()) {
++      if (dwMilliseconds == 0)
++        return WAIT_TIMEOUT;
++      if (dwMilliseconds == INFINITE) {
++        while (!ready())
++          state_->cv.wait(lock);
++      } else {
++        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(dwMilliseconds);
++        while (!ready()) {
++          auto now = std::chrono::steady_clock::now();
++          if (now >= deadline)
++            return WAIT_TIMEOUT;
++          state_->cv.wait_for(lock, deadline - now);
++        }
++      }
++    }
++    if (state_->abandoned)
++      return WAIT_ABANDONED;
++    state_->owned = true;
++    local_owned_ = true;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE ReleaseSync(UINT64 Key) override {
++    if (!state_)
++      return E_FAIL;
++    {
++      std::lock_guard<dxmt::mutex> lock(state_->mutex);
++      if (!local_owned_)
++        return E_FAIL;
++    }
++    device_->GetImmediateContextPrivate()->WaitUntilGPUIdle();
++    {
++      std::lock_guard<dxmt::mutex> lock(state_->mutex);
++      state_->owned = false;
++      state_->key = Key;
++      local_owned_ = false;
++      state_->cv.notify_all();
++    }
++    return S_OK;
++  }
++
++private:
++  IUnknown *outer_;
++  MTLD3D11Device *device_;
++  std::shared_ptr<SharedKeyedMutexState> state_;
++  bool local_owned_ = false;
++};
++
+ #pragma region DeviceTexture
+ 
+ template <typename tag_texture>
+@@ -33,6 +175,7 @@ private:
+   float min_lod = 0.0;
+   D3DKMT_HANDLE local_kmt_ = 0;
+   D3DKMT_HANDLE global_kmt_ = 0;
++  std::unique_ptr<MTLDXGIKeyedMutex> keyed_mutex_;
+ 
+   using SRVBase =
+       TResourceViewBase<tag_shader_resource_view<DeviceTexture<tag_texture>>>;
+@@ -410,6 +553,28 @@ public:
+   void SetMinLOD(float MinLod) override { min_lod = MinLod; }
+ 
+   float GetMinLOD() override { return min_lod; }
++
++  void AttachKeyedMutex(const char *mach_port_name) {
++    if (auto state = GetOrCreateKeyedMutexState(mach_port_name))
++      keyed_mutex_ = std::make_unique<MTLDXGIKeyedMutex>(
++          static_cast<IUnknown *>(static_cast<D3D11ResourceCommon *>(this)),
++          this->m_parent, std::move(state));
++  }
++
++  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++    if (riid == __uuidof(IDXGIKeyedMutex)) {
++      if (!keyed_mutex_) {
++        *ppvObject = nullptr;
++        return E_NOINTERFACE;
++      }
++      this->AddRef();
++      *ppvObject = static_cast<IDXGIKeyedMutex *>(keyed_mutex_.get());
++      return S_OK;
++    }
++    return TResourceBase<tag_texture, IMTLMinLODClampable>::QueryInterface(riid, ppvObject);
++  }
+ };
+ 
+ struct SharedResourceData {
+@@ -699,13 +864,13 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       return E_FAIL;
+     }
+ 
+-    // TODO: handle keyed mutex
+-
+     initialize(std::move(allocation));
+     {
+       auto *tex = ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
+                                              create.hGlobalShare, pDevice));
+       tex->SetMipBias(mip_bias);
++      if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
++        tex->AttachKeyedMutex(runtimeData.mach_port_name);
+       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(tex);
+     }
+     return S_OK;
+@@ -760,8 +925,8 @@ CreateDeviceTexture3D(MTLD3D11Device *pDevice,
+ template <typename tag>
+ HRESULT
+ ImportSharedTextureInternal(
+-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort, REFIID riid,
+-    void **ppTexture
++    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort,
++    const char *machPortName, D3DKMT_HANDLE globalHandle, REFIID riid, void **ppTexture
+ ) {
+   WMTTextureInfo info;
+   typename tag::DESC1 finalDesc;
+@@ -774,7 +939,10 @@ ImportSharedTextureInternal(
+     return E_FAIL;
+   texture->rename(std::move(allocation));
+ 
+-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
++  Com<DeviceTexture<tag>> device_texture =
++      (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), 0, globalHandle, pDevice)));
++  if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
++    device_texture->AttachKeyedMutex(machPortName);
+   return device_texture->QueryInterface(riid, ppTexture);
+ }
+ 
+@@ -833,19 +1001,20 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+     return E_INVALIDARG;
+   }
+ 
++  D3DKMT_HANDLE globalHandle = static_cast<D3DKMT_HANDLE>(reinterpret_cast<uintptr_t>(hResource));
+   switch (runtimeData.dimension)
+   {
+   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+     return ImportSharedTextureInternal<tag_texture_1d>(
+-        pDevice, &runtimeData.desc.desc1d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mach_port_name, globalHandle, riid, ppTexture
+     );
+   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+     return ImportSharedTextureInternal<tag_texture_2d>(
+-        pDevice, &runtimeData.desc.desc2d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mach_port_name, globalHandle, riid, ppTexture
+     );
+   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+     return ImportSharedTextureInternal<tag_texture_3d>(
+-        pDevice, &runtimeData.desc.desc3d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mach_port_name, globalHandle, riid, ppTexture
+     );
+   default:
+     ERR("ImportSharedTexture: Unsupported resource dimension");
+@@ -929,15 +1098,15 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
+   {
+   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+     return ImportSharedTextureInternal<tag_texture_1d>(
+-        pDevice, &runtimeData.desc.desc1d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mach_port_name, 0, riid, ppTexture
+     );
+   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+     return ImportSharedTextureInternal<tag_texture_2d>(
+-        pDevice, &runtimeData.desc.desc2d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mach_port_name, 0, riid, ppTexture
+     );
+   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+     return ImportSharedTextureInternal<tag_texture_3d>(
+-        pDevice, &runtimeData.desc.desc3d, mach_port, riid, ppTexture
++        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mach_port_name, 0, riid, ppTexture
+     );
+   default:
+     ERR("ImportSharedTexture: Unsupported resource dimension");
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 82a53ec6..314b8769 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -193,6 +193,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     mem_census_add(MEMOWN_TEX_LINEAR, ta->census_bytes_);
+     return ta;
+   }
++  if (flags.test(TextureAllocationFlag::Shared))
++    is_shared_ = true;
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+   auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
+   ta->census_owner_ = MEMOWN_TEX_PRIVATE;                  /* ml677 */
+@@ -218,9 +220,9 @@ Texture::import(mach_port_t mach_port) {
+     if (info.options & WMTResourceHazardTrackingModeUntracked)
+       flags.set(TextureAllocationFlag::NoTracking);
+     flags.set(TextureAllocationFlag::Shared);
++    is_shared_ = true;
+     return new TextureAllocation(this, std::move(texture), info, flags);
+   }
+-  assert(texture && "failed to import shared texture");
+   return nullptr;
+ }
+ 
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 849641d8..6ea563ba 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -199,6 +199,7 @@ public:
+    * into it), so a refill computed off-thread from older data is discarded. */
+   uint32_t levelGen(uint32_t level) const { return level < 16 ? level_gen_[level].load(std::memory_order_relaxed) : 0; }
+   void noteLevelWritten(uint32_t level) { if (level < 16) level_gen_[level].fetch_add(1, std::memory_order_relaxed); }
++  bool isShared() const { return is_shared_; }
+   /* first PHYSICAL mip a view starts at */
+   uint32_t
+   firstMiplevel(TextureViewKey view) {
+@@ -313,6 +314,7 @@ private:
+   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */
+   unsigned bytes_per_image_ = 0;
+   unsigned bytes_per_row_ = 0;
++  bool is_shared_ = false;
+ 
+   Rc<TextureAllocation> current_;
+   uint32_t version_ = 0;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 8592f891..112e0379 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -28,6 +28,7 @@ static inline CGDirectDisplayID CGMainDisplayID(void) { return 1; }
+ #if TARGET_OS_IOS
+ #include <objc/message.h>
+ #include <objc/runtime.h>
++#include <pthread.h>
+ #else
+ #include "objc/objc-runtime.h"
+ #endif
+@@ -6089,12 +6090,95 @@ _DispatchData_alloc_init(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++#if TARGET_OS_IOS
++/* In-process registry of shared Metal objects for iOS.
++ * iOS lacks Mach bootstrap registration and all Wine pseudo-processes live
++ * inside the Madeira host process sharing one MTLDevice, so an in-process
++ * table of non-owning weak references lets Device B import the exact texture
++ * or shared event created by Device A under a synthetic non-zero token. */
++extern id objc_initWeak(id *location, id val);
++extern id objc_loadWeakRetained(id *location);
++extern void objc_destroyWeak(id *location);
++
++enum {
++  WMT_IOS_SHARED_TEXTURE = 1,
++  WMT_IOS_SHARED_EVENT = 2,
++};
++
++typedef struct wmt_ios_shared_node {
++  struct wmt_ios_shared_node *next;
++  mach_port_t port;
++  uint32_t kind;
++  id weak_obj;
++  char name[128];
++} wmt_ios_shared_node_t;
++
++static pthread_mutex_t g_wmt_ios_shared_lock = PTHREAD_MUTEX_INITIALIZER;
++static wmt_ios_shared_node_t *g_wmt_ios_shared_head = NULL;
++static uint32_t g_wmt_ios_next_token = 0x4d410001u;
++
++static void
++wmt_ios_shared_prune_locked(void) {
++  wmt_ios_shared_node_t **pp = &g_wmt_ios_shared_head;
++  while (*pp) {
++    wmt_ios_shared_node_t *cur = *pp;
++    id alive = objc_loadWeakRetained(&cur->weak_obj);
++    if (alive) {
++      [alive release];
++      pp = &cur->next;
++    } else {
++      *pp = cur->next;
++      objc_destroyWeak(&cur->weak_obj);
++      free(cur);
++    }
++  }
++}
++
++static mach_port_t
++wmt_ios_shared_register(id obj, uint32_t kind) {
++  if (!obj)
++    return 0;
++  wmt_ios_shared_node_t *node = calloc(1, sizeof(*node));
++  if (!node)
++    return 0;
++  pthread_mutex_lock(&g_wmt_ios_shared_lock);
++  wmt_ios_shared_prune_locked();
++  mach_port_t token = g_wmt_ios_next_token++;
++  if (!token)
++    token = g_wmt_ios_next_token++;
++  node->port = token;
++  node->kind = kind;
++  objc_initWeak(&node->weak_obj, obj);
++  node->next = g_wmt_ios_shared_head;
++  g_wmt_ios_shared_head = node;
++  pthread_mutex_unlock(&g_wmt_ios_shared_lock);
++  return token;
++}
++
++static id
++wmt_ios_shared_lookup(mach_port_t port, uint32_t kind) {
++  if (!port)
++    return nil;
++  pthread_mutex_lock(&g_wmt_ios_shared_lock);
++  wmt_ios_shared_prune_locked();
++  id result = nil;
++  for (wmt_ios_shared_node_t *cur = g_wmt_ios_shared_head; cur; cur = cur->next) {
++    if (cur->port == port && cur->kind == kind) {
++      result = objc_loadWeakRetained(&cur->weak_obj);
++      break;
++    }
++  }
++  pthread_mutex_unlock(&g_wmt_ios_shared_lock);
++  return result;
++}
++#else
+ @interface MTLSharedTextureHandle ()
+ 
+ - (MTLSharedTextureHandle *)initWithMachPort:(mach_port_t)port;
+ - (mach_port_t)createMachPort;
+ 
+ @end
++#endif
+ 
+ static NTSTATUS
+ _MTLDevice_newSharedTexture(void *obj) {
+@@ -6120,6 +6204,31 @@ _MTLDevice_newSharedTexture(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTTextureInfo *info = params->info.ptr;
+ 
++#if TARGET_OS_IOS
++  if (info->mach_port) {
++    id<MTLTexture> ret = (id<MTLTexture>)wmt_ios_shared_lookup(info->mach_port, WMT_IOS_SHARED_TEXTURE);
++    if (ret) {
++      extract_texture_descriptor(ret, info);
++      info->gpu_resource_id = [ret gpuResourceID]._impl;
++    }
++    params->ret = (obj_handle_t)ret;
++  } else {
++    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++    fill_texture_descriptor(desc, info);
++    id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
++    if (!ret)
++      ret = [device newTextureWithDescriptor:desc];
++    params->ret = (obj_handle_t)ret;
++    if (ret) {
++      info->gpu_resource_id = [ret gpuResourceID]._impl;
++      info->mach_port = wmt_ios_shared_register(ret, WMT_IOS_SHARED_TEXTURE);
++    } else {
++      info->gpu_resource_id = 0;
++      info->mach_port = 0;
++    }
++    [desc release];
++  }
++#else
+   if (info->mach_port) {
+     MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
+     id<MTLTexture> ret = [device newSharedTextureWithHandle:handle];
+@@ -6133,28 +6242,42 @@ _MTLDevice_newSharedTexture(void *obj) {
+     id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
+     params->ret = (obj_handle_t)ret;
+     info->gpu_resource_id = [ret gpuResourceID]._impl;
+-#if TARGET_OS_IOS
+-    /* An iOS app cannot bootstrap-register the port, so the caller could only
+-     * fail the creation (Crysis Remastered then crashed on the views it never
+-     * got). Without a port DXMT keeps the texture unshared (ml866). */
+-    info->mach_port = 0;
+-#else
+     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
+     info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
+     [handle release];
+-#endif
+     [desc release];
+   }
++#endif
+ 
+   return STATUS_SUCCESS;
+ }
+ 
++#if !TARGET_OS_IOS
+ /* Private API to register a mach port with the bootstrap server */
+ extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
++#endif
+ 
+ static NTSTATUS
+ _WMTBootstrapRegister(void *obj) {
+   struct unixcall_bootstrap *params = obj;
++#if TARGET_OS_IOS
++  mach_port_t rp = params->mach_port;
++  if (!rp || !params->name[0])
++    return STATUS_UNSUCCESSFUL;
++  pthread_mutex_lock(&g_wmt_ios_shared_lock);
++  wmt_ios_shared_prune_locked();
++  NTSTATUS ret = STATUS_UNSUCCESSFUL;
++  for (wmt_ios_shared_node_t *cur = g_wmt_ios_shared_head; cur; cur = cur->next) {
++    if (cur->port == rp) {
++      strncpy(cur->name, params->name, sizeof(cur->name) - 1);
++      cur->name[sizeof(cur->name) - 1] = '\0';
++      ret = STATUS_SUCCESS;
++      break;
++    }
++  }
++  pthread_mutex_unlock(&g_wmt_ios_shared_lock);
++  return ret;
++#else
+   mach_port_t rp = params->mach_port;
+   mach_port_t bp;
+ 
+@@ -6163,11 +6286,26 @@ _WMTBootstrapRegister(void *obj) {
+   NTSTATUS ret = bootstrap_register2(bp, params->name, rp, 0) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+   mach_port_deallocate(mach_task_self(), bp);
+   return ret;
++#endif
+ }
+ 
+ static NTSTATUS
+ _WMTBootstrapLookUp(void *obj) {
+   struct unixcall_bootstrap *params = obj;
++#if TARGET_OS_IOS
++  mach_port_t rp = 0;
++  pthread_mutex_lock(&g_wmt_ios_shared_lock);
++  wmt_ios_shared_prune_locked();
++  for (wmt_ios_shared_node_t *cur = g_wmt_ios_shared_head; cur; cur = cur->next) {
++    if (cur->name[0] && strncmp(cur->name, params->name, sizeof(cur->name)) == 0) {
++      rp = cur->port;
++      break;
++    }
++  }
++  pthread_mutex_unlock(&g_wmt_ios_shared_lock);
++  params->mach_port = rp;
++  return rp ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++#else
+   mach_port_t rp = 0;
+   mach_port_t bp;
+ 
+@@ -6177,8 +6315,10 @@ _WMTBootstrapLookUp(void *obj) {
+   mach_port_deallocate(mach_task_self(), bp);
+   params->mach_port = rp;
+   return ret;
++#endif
+ }
+ 
++#if !TARGET_OS_IOS
+ @protocol MTLDeviceSPI <MTLDevice>
+ 
+ - (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)machPort;
+@@ -6190,11 +6330,16 @@ _WMTBootstrapLookUp(void *obj) {
+ - (mach_port_t)eventPort;
+ 
+ @end
++#endif
+ 
+ static NTSTATUS
+ _MTLSharedEvent_createMachPort(void *obj) {
+   struct unixcall_mtlsharedevent_createmachport *params = obj;
+   id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->event;
++#if TARGET_OS_IOS
++  params->ret_mach_port = wmt_ios_shared_register(event, WMT_IOS_SHARED_EVENT);
++  return params->ret_mach_port ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++#else
+   MTLSharedEventHandle *handle = [event newSharedEventHandle];
+   mach_port_t port = [handle eventPort];
+   
+@@ -6206,15 +6351,22 @@ _MTLSharedEvent_createMachPort(void *obj) {
+   params->ret_mach_port = port;
+   [handle release];
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _MTLDevice_newSharedEventWithMachPort(void *obj) {
+   struct unixcall_mtldevice_newsharedeventwithmachport *params = obj;
++#if TARGET_OS_IOS
++  id<MTLSharedEvent> event = (id<MTLSharedEvent>)wmt_ios_shared_lookup(params->mach_port, WMT_IOS_SHARED_EVENT);
++  params->ret_event = (obj_handle_t)event;
++  return event ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++#else
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
+   params->ret_event = (obj_handle_t)[deviceSPI newSharedEventWithMachPort:params->mach_port];
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS

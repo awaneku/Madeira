@@ -790,12 +790,12 @@ OVERLAY = {
     "env.MADEIRA_PROMOTE": {"title": "Hold the display at its maximum rate"},
     # madeira-bcd: GTA V Enhanced's Social Club (StikJITHelper.swift, process_ios.c, virtual_ios.c).
     "pool-split": {"category": "Memory & JIT pool", "title": "Split JIT pool around the main thread's stack",
-                "kind": "bool", "default": "0",
+                "kind": "bool", "default": "1",
                 "note": "1: when the pool would shrink below its size (pool, 896 MB by default) because the main "
                         "thread's stack splits the only executable band, the free run above the stack becomes a "
-                        "second debugger region and both form one pool (about 880 MB instead of 560-630 MB). Costs "
-                        "the second region's size in memory. Off by default; read at launch, the game's own file "
-                        "wins."},
+                        "second debugger region and both form one pool (about 800-880 MB instead of 560-630 MB). Costs "
+                        "the second region's size in memory. On by default (0 disables); read at launch, the game's "
+                        "own file wins."},
     "pool-page-fit": {"category": "Memory & JIT pool", "title": "Fit split pool regions to memory pages",
                 "kind": "bool", "default": "0",
                 "note": "With pool-split on: fit regions A/B to 16 KB pages instead of 16 MB steps, retaining small "

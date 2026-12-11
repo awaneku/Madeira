@@ -86,6 +86,18 @@ enum JITPoolMeter {
         return "JIT \(usedMB)/\(totalMB) MB" + (notes.isEmpty ? "" : " (" + notes.joined(separator: ", ") + ")")
     }
 
+    /// Total usable megabytes left in the JIT pool after subtracting any split
+    /// holes (which are span gaps never handed out as code memory), or nil
+    /// before the pool size has been reported.
+    static func usableMB(_ s: State) -> Int? {
+        let gap = s.holes.reduce(UInt64(0)) { $0 + ($1.end - $1.start) }
+        let span = s.total > 0 ? s.total : UInt64(s.sizeMB ?? 0) << 20
+        guard s.total > 0 || s.sizeMB != nil else { return nil }
+        let total = span - min(gap, span)
+        let mb = (total >> 20) + (total & ((1 << 20) - 1) >= 1 << 19 ? 1 : 0)
+        return mb <= UInt64(Int.max) ? Int(mb) : Int.max
+    }
+
     /// "hole [0x1d000000,0x25000000)" -> Hole(0x1d000000, 0x25000000).
     static func hole(_ text: Substring, after marker: String) -> Hole? {
         guard let r = text.range(of: marker) else { return nil }
