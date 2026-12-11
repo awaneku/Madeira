@@ -22,13 +22,20 @@ for needle in [
     "MTLDXGIKeyedMutex",
     "GetOrCreateKeyedMutexState",
     "NoteSharedWrite",
+    "FlushIfPendingSharedWrite",
+    "pending_shared_flush",
     "WaitCPUFence",
     "WaitUntilGPUIdle",
     "static_cast<D3DKMT_HANDLE>",
     "isShared()",
+    "[dxmt-shared]",
 ]:
     assert needle in p2_text, f"patch 0002 missing {needle!r}"
 
+assert "ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), 0, globalHandle, pDevice))" not in p2_text, (
+    "ImportSharedTextureInternal must not double-AddRef via ref(new DeviceTexture) inside Com<T>"
+)
+assert "WaitUntilGPUIdle" in p2_text
 assert "Without a port DXMT keeps the texture unshared (ml866)" in p2_text, (
     "patch 0002 should remove the iOS info->mach_port = 0 shared-texture disablement"
 )
@@ -45,6 +52,41 @@ finally:
 
 status_after = subprocess.check_output(["git", "-C", str(dxmt), "status", "--short"], text=True)
 assert not status_after.strip(), f"dxmt submodule dirty after check: {status_after}"
+
+# Verify Wine PE patches apply cleanly and are wired into all Wine PE build scripts.
+wine_patches = ROOT / "build" / "wine-pe" / "patches"
+wp1 = wine_patches / "0001-mfreadwrite-preserve-dxgi-samples.patch"
+wp2 = wine_patches / "0002-winegstreamer-vproc-flush-and-write-lock.patch"
+wp_apply = wine_patches / "apply.sh"
+assert wp1.is_file() and wp2.is_file() and wp_apply.is_file(), "missing wine-pe patches"
+wp1_text = wp1.read_text(encoding="utf-8")
+assert "sample_has_dx_surface" in wp1_text and "IID_IMFDXGIBuffer" in wp1_text
+assert "MF_SOURCE_READER_D3D11_BIND_FLAGS" in wp1_text
+wp2_text = wp2.read_text(encoding="utf-8")
+assert "MFT_MESSAGE_COMMAND_FLUSH" in wp2_text and "wg_transform_flush" in wp2_text
+assert "MF2DBuffer_LockFlags_Write" in wp2_text and "MF2DBuffer_LockFlags_Read" in wp2_text
+
+for script_rel in [
+    "build/windows-runtime/build.sh",
+    "build/wine-pe/build-modules.sh",
+    "build/wine-i386/build.sh",
+]:
+    assert "build/wine-pe/patches/apply.sh" in (ROOT / script_rel).read_text(encoding="utf-8"), script_rel
+
+wine = ROOT / "wine"
+wine_before = subprocess.check_output(["git", "-C", str(wine), "status", "--short"], text=True)
+assert not wine_before.strip(), f"wine submodule dirty before check: {wine_before}"
+try:
+    subprocess.run(["git", "-C", str(wine), "apply", str(wp1)], check=True)
+    subprocess.run(["git", "-C", str(wine), "apply", str(wp2)], check=True)
+finally:
+    subprocess.run(["git", "-C", str(wine), "checkout", "--", "."], check=True)
+wine_after = subprocess.check_output(["git", "-C", str(wine), "status", "--short"], text=True)
+assert not wine_after.strip(), f"wine submodule dirty after check: {wine_after}"
+
+# Verify ARM64 NEON NV12->RGBA fast path in winegstreamer_unixlib_ios.c.
+wg_unix = (ROOT / "build" / "ntdll-unix" / "winegstreamer_unixlib_ios.c").read_text(encoding="utf-8")
+assert "#include <arm_neon.h>" in wg_unix and "vtrn1_u8" in wg_unix and "vst4_u8" in wg_unix
 
 # Verify JIT pool default & small-pool banner gating.
 stik = (ROOT / "app" / "Madeira" / "StikJITHelper.swift").read_text(encoding="utf-8")

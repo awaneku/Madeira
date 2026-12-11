@@ -100,6 +100,8 @@ GAME_MODULES="msvcr70 msvcr71 msvcr80 msvcr90 msvcr100 msvcrt20 msvcrt40 msvcirt
     $(grep -v '^#' "$R/build/wine-pe/farm-modules.txt")
 [ -x "$STRIP" ] || { echo "llvm-mingw not found at $TC (docs/BUILDING.md)" >&2; exit 1; }
 
+[ -n "${WINE_FIXTURE_ROOT:-}" ] || bash "$R/build/wine-pe/patches/apply.sh"
+
 targets=()
 names=()   # the installed file name of each target
 for m in "$@"; do
