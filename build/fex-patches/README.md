@@ -12,6 +12,8 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
 | Patch | What it fixes |
 |---|---|
 | `0001-windows-ios-smc-traps-per-16k-host-page.patch` | Self-modifying-code write traps per 16 KB iOS host page, both modules (The Escapists 2, Project Zomboid) |
+| `0002-ios-fix-codebufferlist-deadlock-and-internal-inval.patch` | Break `CodeInvalidationMutex` <-> `CodeBufferListLock` AB-BA deadlock (`fextl::list` + splice outside lock, `OldLatest` drop outside `LatestMutex`, skip Wine memory notifications on FEX arena and JIT pool) |
+| `0003-windows-ios-smc-cross-page-and-simd-fastpath.patch` | Untrap straddled next 16 KB host page on cross-page SMC stores and fast-path plain SIMD stores (`STR`/`STUR`/`STNP`/`STP`) without backpatch spinlock / SIGBUS spam |
 
 A patch must apply on the current FEX pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).

@@ -1,0 +1,142 @@
+Windows/iOS: untrap cross-page SMC stores and fast-path SIMD stores
+
+1. InvalidationTracker::HandleRWXAccessViolation (FEX_IOS_HOST): multi-byte /
+   SIMD stores (STNP/STP Q = 32B, ST4 = 64B) near the end of a writable 4KB/16KB
+   page can straddle into a write-trapped sibling page while hardware reports
+   FAR in the lower page (causing an infinite retry livelock, 813k faults /
+   25.8s freeze in Cult of the Lamb). Check Next4K when FaultAddress is within
+   64 bytes of a 4KB boundary and invalidate/untrap both distinct host pages.
+2. IosSmcStoreFastPath (ARM64EC Module.cpp): fast-path plain SIMD stores
+   (STR/STUR/STNP/STP, all with V=1 and L=0) alongside GPR STR/STUR so they
+   return immediately without entering HandleUnalignedAccess, taking the
+   backpatch spinlock, or spamming "Unhandled JIT SIGBUS".
+
+Applies on top of 0001 and 0002 (FEX pin 6fb1b50).
+Madeira-only: not for FEX-Emu.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 0641482e..3d8f9cf7 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -562,6 +562,96 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
+ 
+ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress,
+                                                    bool* HotPage) {
++#ifdef FEX_IOS_HOST
++  // MADEIRA: multi-byte / SIMD stores (STP/STNP Q = 32B, ST4 = 64B) near the end of a writable
++  // 4KB/16KB page can straddle into a write-trapped sibling page while reporting FAR in the lower
++  // page. Check both FaultAddress and the next 4KB page when a store of up to 64 bytes can cross.
++  static constexpr uint64_t MADEIRA_MAX_STORE_SPAN = 64;
++  uint64_t TrapPages[2] {};
++  unsigned NumTrapPages = 0;
++  {
++    std::shared_lock Lock(IntervalsLock);
++    if (RWXIntervals.Query(FaultAddress).Enclosed) {
++      TrapPages[NumTrapPages++] = FaultAddress & MADEIRA_TRAP_PAGE_MASK;
++    }
++    const uint64_t OffsetIn4K = FaultAddress & (FEXCore::Utils::FEX_PAGE_SIZE - 1);
++    if (OffsetIn4K + MADEIRA_MAX_STORE_SPAN > FEXCore::Utils::FEX_PAGE_SIZE &&
++        FaultAddress <= std::numeric_limits<uint64_t>::max() - FEXCore::Utils::FEX_PAGE_SIZE) {
++      const uint64_t Next4K = (FaultAddress & FEXCore::Utils::FEX_PAGE_MASK) + FEXCore::Utils::FEX_PAGE_SIZE;
++      if (RWXIntervals.Query(Next4K).Enclosed) {
++        const uint64_t NextTrap = Next4K & MADEIRA_TRAP_PAGE_MASK;
++        if (NumTrapPages == 0 || TrapPages[0] != NextTrap) {
++          TrapPages[NumTrapPages++] = NextTrap;
++        }
++      }
++    }
++  }
++
++  if (!NumTrapPages) {
++    return false;
++  }
++
++  auto UntrapHostPage = [&](uint64_t TrapPage) {
++    // MADEIRA 16K traps: every RWX 4 KB page of the host page, each with its own untrap protection.
++    for (uint64_t Page = TrapPage; Page < TrapPage + MADEIRA_TRAP_PAGE_SIZE; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++      ULONG PageUntrapProt = 0;
++      {
++        std::shared_lock Lock(IntervalsLock);
++        if (!RWXIntervals.Query(Page).Enclosed) {
++          continue;
++        }
++        PageUntrapProt = GetUntrapProt(Page);
++      }
++      ULONG TmpProt;
++      void* TmpAddress = reinterpret_cast<void*>(Page);
++      SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
++      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, PageUntrapProt, &TmpProt);
++    }
++  };
++
++  bool AllHot = true;
++  for (unsigned i = 0; i < NumTrapPages; ++i) {
++    const uint64_t TrapPage = TrapPages[i];
++    if (IsHotSMCPage(TrapPage)) {
++      // MADEIRA: blocks from a hot page check their own code, so a write there only needs the page
++      // writable again (a write the host cannot complete on its own still arrives here).
++      UntrapHostPage(TrapPage);
++      continue;
++    }
++
++    AllHot = false;
++    // MADEIRA: a page that turns hot here is invalidated below as usual, once: from then on nothing
++    // compiled from it relies on the write trap.
++    if (CountSMCWriteFault(TrapPage)) {
++      static std::atomic<uint32_t> HotLogCount {0};
++      if (HotLogCount.fetch_add(1, std::memory_order_relaxed) < 16) {
++        LogMan::Msg::EFmt("[smc-hot] page {:#x} took {} write faults within a second: no longer write-protected, its blocks "
++                          "validate their code per instruction (MADEIRA_SMC_HOT_PAGE=0 disables)",
++                          TrapPage, HotPageThreshold);
++      }
++    }
++    // IntervalsLock cannot be held during invalidation
++    {
++      const bool Locked = LockCodeInvalidationUnlessHeld("write-fault", TrapPage);
++
++      InvalidateIntervalInternalLocked(TrapPage, MADEIRA_TRAP_PAGE_SIZE);
++
++      // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
++      UntrapHostPage(TrapPage);
++      if (Locked) {
++        CTX.GetCodeInvalidationMutex().unlock();
++      }
++    }
++  }
++
++  if (HotPage) {
++    *HotPage = AllHot;
++  }
++  if (!AllHot) {
++    DetectMonoBackpatcherBlock(Thread, HostPc);
++  }
++  return true;
++#else
+   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
+     std::shared_lock Lock(IntervalsLock);
+     if (!RWXIntervals.Query(Address).Enclosed) {
+@@ -625,6 +715,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     return true;
+   }
+   return false;
++#endif
+ }
+ 
+ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 98c7e6a3..c5b73d57 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -916,6 +916,12 @@ static bool IosSmcStoreFastPath(FEXCore::Core::InternalThreadState* Thread, ARM6
+   if ((Instr & IosStrImmMask) == IosStrImmInst) {
+     return true;  // no handler family matches: it declines, Pc unchanged
+   }
++  // Plain SIMD stores (all have V=1, L=0; never atomic/exclusive): decline without entering HandleUnalignedAccess/BP lock.
++  if ((Instr & 0x3F40'0000u) == 0x3D00'0000u ||  // SIMD STR Bt/Ht/St/Dt/Qt, [Xn, #uimm12]
++      (Instr & 0x3F40'0C00u) == 0x3C00'0000u ||  // SIMD STUR Bt/Ht/St/Dt/Qt, [Xn, #simm9]
++      (Instr & 0x3E40'0000u) == 0x2C00'0000u) {  // SIMD STNP/STP St/Dt/Qt
++    return true;
++  }
+   if ((Instr & IosSturMask) != IosSturInst && (Instr & IosStrRegMask) != IosStrRegInst) {
+     return false;  // an atomic or anything else: unchanged path
+   }

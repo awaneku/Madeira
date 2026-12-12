@@ -1,0 +1,203 @@
+Windows/FEXCore: break CodeInvalidationMutex <-> CodeBufferListLock AB-BA deadlock
+
+ContextImpl::OnCodeBufferAllocated held CodeBufferListLock while appending to a
+fextl::vector<std::weak_ptr<CodeBuffer>>. When vector growth or destruction called
+rpmalloc / NtAllocateVirtualMemory / NtFreeVirtualMemory, Wine's NotifyMemory*
+callbacks re-entered InvalidationTracker and acquired CodeInvalidationMutex,
+deadlocking against InvalidationTracker::InvalidateIntervalInternalLocked ->
+InvalidateCodeBuffersCodeRange (which holds CodeInvalidationMutex and locks
+CodeBufferListLock).
+
+Fixes three related hazards:
+1. Change CodeBufferList to fextl::list and pre-allocate / splice nodes outside
+   CodeBufferListLock in OnCodeBufferAllocated and InvalidateCodeBuffersCodeRange.
+2. In CodeBufferManager::AllocateNew (FEX_IOS_HOST), drop the replaced Latest
+   CodeBuffer outside LatestMutex so ~CodeBuffer/VirtualFree never runs under lock.
+3. Skip Wine NotifyMemory* invalidations for FEX's own host arena and ARM64/EC
+   JIT RX pool (never executable guest x86-64 code), and populate
+   ios_fex_jit_pool_rx/end in ARM64EC ProcessInit() alongside WOW64.
+
+Applies on top of 0001-windows-ios-smc-traps-per-16k-host-page.patch (pin 6fb1b50).
+Madeira-only: not for FEX-Emu.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 3b3c7ac78..55137ab64 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -12,6 +12,7 @@
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
++#include <FEXCore/fextl/list.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/set.h>
+ #include <FEXCore/fextl/string.h>
+@@ -513,6 +514,7 @@ private:
+   std::atomic<uint64_t> MonoBackpatcherBlock;
+ 
+   std::mutex CodeBufferListLock;
+-  fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
++  // List (never vector) with splice outside lock so OnCodeBufferAllocated/invalidation never call rpmalloc under CodeBufferListLock.
++  fextl::list<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+ };
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8884ec062..cd59b4675 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -667,9 +667,12 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+     Symbols.RegisterJITSpace(Buffer->Ptr, Buffer->AllocatedSize);
+   }
+ 
++  // Pre-allocate the list node outside CodeBufferListLock so lock hold never enters rpmalloc/VirtualAlloc/NotifyMemory*.
++  fextl::list<std::weak_ptr<CPU::CodeBuffer>> Node;
++  Node.emplace_back(Buffer);
+   {
+     std::scoped_lock lk {CodeBufferListLock};
+-    CodeBufferList.emplace_back(Buffer);
++    CodeBufferList.splice(CodeBufferList.end(), Node);
+   }
+ }
+ 
+@@ -2358,14 +2361,18 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
+   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
+ 
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+-  std::scoped_lock lk {CodeBufferListLock};
+-  auto it = CodeBufferList.begin();
+-  while (it != CodeBufferList.end()) {
+-    if (auto Strong = it->lock()) {
+-      Strong->LookupCache->InvalidateRange(Start, Length);
+-      it++;
+-    } else {
+-      it = CodeBufferList.erase(it);
++  fextl::list<std::weak_ptr<CPU::CodeBuffer>> Expired;
++  {
++    std::scoped_lock lk {CodeBufferListLock};
++    auto it = CodeBufferList.begin();
++    while (it != CodeBufferList.end()) {
++      if (auto Strong = it->lock()) {
++        Strong->LookupCache->InvalidateRange(Start, Length);
++        ++it;
++      } else {
++        auto dead = it++;
++        Expired.splice(Expired.end(), CodeBufferList, dead);
++      }
+     }
+   }
+ }
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index 05895e90d..9acb9600c 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -597,12 +597,14 @@ namespace CPU {
+       static std::atomic<int> GenLogCount {0};
+       long PrevUseCount = 0;
+       size_t PrevSize = 0;
++      fextl::shared_ptr<CodeBuffer> OldLatest;
+       {
+         std::scoped_lock lk {LatestMutex};
+         if (Latest) {
+           PrevUseCount = Latest.use_count();
+           PrevSize = Latest->AllocatedSize;
+         }
++        OldLatest = std::move(Latest);
+         Latest = Buffer;
+         LatestOffset = 0;
+       }
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 2a76ec203..98c7e6a39 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -121,6 +121,8 @@ static uint32_t IosEcExitLean = 0;
+  * bitmap there. (Kept out of this file's data: another word here shifted a neighbour into a misaligned
+  * adrp/ldr pair at link time.) */
+ extern "C" uint32_t IosRetToJit;
++extern "C" uintptr_t ios_fex_jit_pool_rx;
++extern "C" uintptr_t ios_fex_jit_pool_end;
+ #endif // FEX_IOS_HOST
+ 
+ namespace Exception {
+@@ -1157,8 +1159,14 @@ NTSTATUS ProcessInit() {
+   {
+     const char *rw_env = getenv("WINE_IOS_JIT_RW");
+     const char *rx_env = getenv("WINE_IOS_JIT_RX");
++    const char *size_env = getenv("WINE_IOS_JIT_SIZE");
+     uint64_t rw = rw_env ? strtoull(rw_env, nullptr, 16) : 0;
+     uint64_t rx = rx_env ? strtoull(rx_env, nullptr, 16) : 0;
++    uint64_t pool_size = size_env ? strtoull(size_env, nullptr, 16) : 0;
++    if (rx && pool_size) {
++      ios_fex_jit_pool_rx = static_cast<uintptr_t>(rx);
++      ios_fex_jit_pool_end = static_cast<uintptr_t>(rx + pool_size);
++    }
+     int64_t off = (rw && rx) ? (int64_t)(rw - rx) : 0;
+     HANDLE stderr_h = NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters
+         ? reinterpret_cast<HANDLE>(reinterpret_cast<RTL_USER_PROCESS_PARAMETERS64*>(
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 073d558b..0641482e 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -22,6 +22,10 @@ extern "C" uint64_t FEX_MadeiraIRCapTarget;
+  * namespace FEX::Windows would mangle it as FEX::Windows::ios_fex_mono_arm. */
+ #ifdef FEX_IOS_HOST
+ extern "C" void ios_fex_mono_arm(uint64_t Base, uint64_t End);
++extern "C" uintptr_t ios_fex_band_base;
++extern "C" uintptr_t ios_fex_band_end;
++extern "C" uintptr_t ios_fex_jit_pool_rx;
++extern "C" uintptr_t ios_fex_jit_pool_end;
+ #endif
+ #if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+ extern "C" int IosSubfloorEnum(int Index, uint64_t* Low, uint64_t* Real, uint64_t* Size);  // ml1207, IosJitAlias.cpp
+@@ -99,7 +103,28 @@ static bool ProtIsWritable(ULONG Prot) {
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++#ifdef FEX_IOS_HOST
++// FEX's own host arena and dual-mapped JIT RX pool never hold guest x86-64 code;
++// skipping Wine memory notifications on them prevents recursive/AB-BA lock cycles.
++static bool IsFexInternalRange(uint64_t Address, uint64_t Size) {
++  if (!Address) {
++    return false;
++  }
++  auto ContainedIn = [Address, Size](uintptr_t Base, uintptr_t End) {
++    return Base != 0 && End > Base && Address >= Base && Address < End &&
++           (Size == 0 || Size <= static_cast<uint64_t>(End) - Address);
++  };
++  return ContainedIn(ios_fex_band_base, ios_fex_band_end) ||
++         ContainedIn(ios_fex_jit_pool_rx, ios_fex_jit_pool_end);
++}
++#endif
++
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
++#ifdef FEX_IOS_HOST
++  if (IsFexInternalRange(Address, Size)) {
++    return;
++  }
++#endif
+   if (IntervalsLock.HeldByThisThread()) {
+     // FEX's own heap, changed while this thread holds IntervalsLock: see OwnedSharedMutex.
+     NestedNotificationSkips.fetch_add(1, std::memory_order_relaxed);
+@@ -453,6 +478,11 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
+ }
+ 
+ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::InvalidateContainingSection(uint64_t Address, bool Free) {
++#ifdef FEX_IOS_HOST
++  if (IsFexInternalRange(Address, 0)) {
++    return {Address, 0};
++  }
++#endif
+   if (IntervalsLock.HeldByThisThread()) {
+     // FEX's own heap, changed while this thread holds IntervalsLock: see OwnedSharedMutex.
+     NestedNotificationSkips.fetch_add(1, std::memory_order_relaxed);
+@@ -487,6 +517,11 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+ }
+ 
+ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free) {
++#ifdef FEX_IOS_HOST
++  if (IsFexInternalRange(Address, Size)) {
++    return;
++  }
++#endif
+   if (IntervalsLock.HeldByThisThread()) {
+     // FEX's own heap, changed while this thread holds IntervalsLock: see OwnedSharedMutex.
+     NestedNotificationSkips.fetch_add(1, std::memory_order_relaxed);
