@@ -665,8 +665,8 @@ index dfc927b4..1400c497 100644
 +  if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
 +    device_texture->AttachKeyedMutex(machPortName);
 +  {
-+    static std::atomic<uint32_t> s_imp{0};
-+    if (s_imp.fetch_add(1, std::memory_order_relaxed) < 8)
++    static std::atomic<uint32_t> s_import_logs{0};
++    if (s_import_logs.fetch_add(1, std::memory_order_relaxed) < 8)
 +      ERR("[dxmt-shared] imported kmt=", reinterpret_cast<void *>(globalHandle),
 +          " port=", MachPort, " fmt=", finalDesc.Format, " misc=", finalDesc.MiscFlags);
 +  }

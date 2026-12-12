@@ -35,6 +35,7 @@ for needle in [
 assert "ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), 0, globalHandle, pDevice))" not in p2_text, (
     "ImportSharedTextureInternal must not double-AddRef via ref(new DeviceTexture) inside Com<T>"
 )
+assert "s_imp{" not in p2_text and "s_imp." not in p2_text, "s_imp collides with mingw <inaddr.h> macro"
 assert "WaitUntilGPUIdle" in p2_text
 assert "Without a port DXMT keeps the texture unshared (ml866)" in p2_text, (
     "patch 0002 should remove the iOS info->mach_port = 0 shared-texture disablement"
