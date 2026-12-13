@@ -6257,6 +6257,7 @@ struct LibraryMetrics: View {
     @State private var donatedMB = 0
     @State private var donorPoolMB = 0
     @State private var donorGuarded = 0
+    @State private var jitPool = JITPoolMeter.State()
     /// Half-second ticks; the figures change every `refresh` seconds (0.5, 1 or 2).
     private let ticks = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     /// ml2021: one cell per figure. A fixed width per cell (the widest value it can show)
@@ -6303,6 +6304,20 @@ struct LibraryMetrics: View {
             result.append(Cell(id: "gpums", label: "GPU MS", value: gpu < 0 || gpuFrameMs <= 0 ? "–" : String(format: "%.1f", gpuFrameMs), width: 56))
         }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
+        if model.overlayFields.contains("JIT memory") {
+            let usage = JITPoolMeter.usageMB(jitPool)
+            let jitValue: String = {
+                guard let usage else { return "–" }
+                return jitPool.exhausted > 0 ? "FULL \(usage.total)" : "\(usage.used)/\(usage.total)"
+            }()
+            let jitTint: Color? = { () -> Color? in
+                if jitPool.exhausted > 0 { return .red }
+                guard colours, let usage, usage.total > 0 else { return nil }
+                let free = usage.total - usage.used
+                return free < 64 ? .red : free < 160 ? .yellow : .green
+            }()
+            result.append(Cell(id: "jit", label: "JIT", value: jitValue, width: 78, tint: jitTint))
+        }
         if model.overlayFields.contains("Swap & donor") {
             if donorPoolMB > 0 { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
             result.append(Cell(id: "swap", label: "SWAP", value: "\(swapFileMB)", width: 54))
@@ -6414,9 +6429,13 @@ struct LibraryMetrics: View {
             .onAppear {
                 lastCount = madeira_shown_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
                 applyGPUMeter()
+                jitPool = JITPoolMeter.current
             }
             .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
-            .onChange(of: model.overlayFields) { _, _ in applyGPUMeter() }
+            .onChange(of: model.overlayFields) { _, _ in
+                applyGPUMeter()
+                if model.overlayFields.contains("JIT memory") { jitPool = JITPoolMeter.current }
+            }
             .onReceive(ticks) { now in
                 tick += 1
                 guard tick % max(1, Int((refresh / 0.5).rounded())) == 0 else { return }
@@ -6438,6 +6457,7 @@ struct LibraryMetrics: View {
                     thermal = state
                 }
                 if model.overlayFields.contains("CPU") { cpu = cpuMeter.sample() }
+                if model.overlayFields.contains("JIT memory") { jitPool = JITPoolMeter.current }
                 if model.overlayFields.contains("Swap & donor") {
                     var file: UInt64 = 0, donated: UInt64 = 0, pool: UInt64 = 0, guarded: UInt64 = 0
                     madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)
@@ -6475,7 +6495,7 @@ struct LibraryMetrics: View {
         }
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).
-        if model.overlayFields.contains("JIT memory") { result.append(JITPoolMeter.text(JITPoolMeter.current) ?? "JIT —") }
+        if model.overlayFields.contains("JIT memory") { result.append(JITPoolMeter.text(jitPool) ?? "JIT —") }
         if model.overlayFields.contains("Swap & donor") {
             // RAM above is the app's own footprint; donated memory is billed to the
             // extension's ledger, so it is shown beside it rather than added to it.

@@ -74,6 +74,16 @@ enum JITPoolMeter {
     /// "JIT 374/560 MB", "JIT FULL 560 MB" once it ran out, "(small)" / "(split)" notes;
     /// nil before the pool is set up. A split pool's holes are left out of both numbers.
     static func text(_ s: State) -> String? {
+        guard let usage = usageMB(s) else { return nil }
+        let notes = [s.shrunk ? "small" : nil, s.holes.isEmpty ? nil : "split"].compactMap { $0 }
+        if s.exhausted > 0 { return "JIT FULL \(usage.total) MB" + (s.holes.isEmpty ? "" : " (split)") }
+        return "JIT \(usage.used)/\(usage.total) MB" + (notes.isEmpty ? "" : " (" + notes.joined(separator: ", ") + ")")
+    }
+
+    /// Used and usable megabytes left in the JIT pool after subtracting any split
+    /// holes (which are span gaps never handed out as code memory), or nil
+    /// before the pool size has been reported.
+    static func usageMB(_ s: State) -> (used: Int, total: Int)? {
         let gap = s.holes.reduce(UInt64(0)) { $0 + ($1.end - $1.start) }
         let below = s.holes.reduce(UInt64(0)) { $0 + (min(s.used, $1.end) > $1.start ? min(s.used, $1.end) - $1.start : 0) }
         let span = s.total > 0 ? s.total : UInt64(s.sizeMB ?? 0) << 20
@@ -81,21 +91,17 @@ enum JITPoolMeter {
         let total = span - min(gap, span), used = s.used - min(below, s.used)
         let totalMB = (total >> 20) + (total & ((1 << 20) - 1) >= 1 << 19 ? 1 : 0)
         let usedMB = (used >> 20) + (used & ((1 << 20) - 1) >= 1 << 19 ? 1 : 0)
-        let notes = [s.shrunk ? "small" : nil, s.holes.isEmpty ? nil : "split"].compactMap { $0 }
-        if s.exhausted > 0 { return "JIT FULL \(totalMB) MB" + (s.holes.isEmpty ? "" : " (split)") }
-        return "JIT \(usedMB)/\(totalMB) MB" + (notes.isEmpty ? "" : " (" + notes.joined(separator: ", ") + ")")
+        return (
+            used: usedMB <= UInt64(Int.max) ? Int(usedMB) : Int.max,
+            total: totalMB <= UInt64(Int.max) ? Int(totalMB) : Int.max
+        )
     }
 
     /// Total usable megabytes left in the JIT pool after subtracting any split
     /// holes (which are span gaps never handed out as code memory), or nil
     /// before the pool size has been reported.
     static func usableMB(_ s: State) -> Int? {
-        let gap = s.holes.reduce(UInt64(0)) { $0 + ($1.end - $1.start) }
-        let span = s.total > 0 ? s.total : UInt64(s.sizeMB ?? 0) << 20
-        guard s.total > 0 || s.sizeMB != nil else { return nil }
-        let total = span - min(gap, span)
-        let mb = (total >> 20) + (total & ((1 << 20) - 1) >= 1 << 19 ? 1 : 0)
-        return mb <= UInt64(Int.max) ? Int(mb) : Int.max
+        usageMB(s)?.total
     }
 
     /// "hole [0x1d000000,0x25000000)" -> Hole(0x1d000000, 0x25000000).

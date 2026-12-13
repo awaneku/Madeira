@@ -100,6 +100,12 @@ check('case "row":' in lib and 'case "column":' in lib and 'let split = all.coun
       'layouts: one row, a column, and the grid of up to five cells a row as before')
 check('guard tick % max(1, Int((refresh / 0.5).rounded())) == 0 else { return }' in lib,
       'the figures change every 0.5, 1 or 2 s')
+metrics = lib[lib.index('struct LibraryMetrics: View {'):]
+check('if model.overlayFields.contains("JIT memory")' in metrics
+      and 'Cell(id: "jit", label: "JIT"' in metrics
+      and 'JITPoolMeter.usageMB(jitPool)' in metrics
+      and 'jitPool = JITPoolMeter.current' in metrics,
+      'the overlay renders a JIT cell and refreshes jitPool from JITPoolMeter.current')
 check('.frame(maxWidth: isMenu ? 48 : nil)' in lib and '.fixedSize(horizontal: !isMenu, vertical: true)' in lib,
       'the floating overlay takes its own width (one long row may be wider than the screen), so it moves sideways too')
 check('OverlayStyleSettings()' in lib and 'Button("Reset overlay style")' in lib,

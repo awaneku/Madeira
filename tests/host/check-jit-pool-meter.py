@@ -13,13 +13,16 @@ root = Path(__file__).resolve().parents[2]
 SWIFTC = os.environ.get('SWIFTC') or shutil.which('swiftc') or str(Path.home() / '.local/share/swiftly/bin/swiftc')
 checks = r'''
 assert(JITPoolMeter.text(JITPoolMeter.current) == nil)
+assert(JITPoolMeter.usageMB(JITPoolMeter.current) == nil)
 JITPoolMeter.note("[22:02:40.904] [ERR] ml1036: no hole fits a 896MB pool — SHRINKING to 560MB")
 JITPoolMeter.note("[22:02:41.548] [OK] JIT pool: RX=0x148000000, RW=0x7000000000, size=560MB")
 assert(JITPoolMeter.text(JITPoolMeter.current) == "JIT 0/560 MB (small)")
+assert(JITPoolMeter.usageMB(JITPoolMeter.current)! == (used: 0, total: 560))
 JITPoolMeter.note("[jit-pool] image 0x119810000+0x70000 (?) → pool 0x148004000 used=0x78000/0x23000000 tramp+0x4000")
 JITPoolMeter.note("[jit-pool] reused freed range off=0x1000 size=0x2000 (freelist 1 ranges) no-madvise")
 JITPoolMeter.note("[jit-pool] image 0x71ffcf0000+0x110000 (ntdll.dll) → pool 0x148078000 used=0x17600000/0x23000000 tramp+0x8000")
 assert(JITPoolMeter.text(JITPoolMeter.current) == "JIT 374/560 MB (small)", JITPoolMeter.text(JITPoolMeter.current)!)
+assert(JITPoolMeter.usageMB(JITPoolMeter.current)! == (used: 374, total: 560))
 JITPoolMeter.note("[jit-pool] EXHAUSTED (image 0x73f5f00000+0x3059000): want=0x3060000 bump=0x17664000/0x23000000 tail_resv=0xa008000")
 assert(JITPoolMeter.current.exhausted == 1 && JITPoolMeter.text(JITPoolMeter.current) == "JIT FULL 560 MB")
 JITPoolMeter.note("[xp] 22:36:38.872 +35.70 dt=315 cpu=25")
@@ -39,6 +42,7 @@ JITPoolMeter.note("[jit-pool] image 0x1+0x1 (a.dll) → pool 0x2 used=0x6400000/
 assert(JITPoolMeter.text(JITPoolMeter.current) == "JIT 100/816 MB (split)", JITPoolMeter.text(JITPoolMeter.current)!)
 JITPoolMeter.note("[jit-pool] anon RWX 0x5 size=0x1000000 → used=0x22000000/0x37000000 NEW off=0x21000000 tid=0024 peb=0x6 rev=ml625")
 assert(JITPoolMeter.text(JITPoolMeter.current) == "JIT 480/816 MB (split)", JITPoolMeter.text(JITPoolMeter.current)!)
+assert(JITPoolMeter.usageMB(JITPoolMeter.current)! == (used: 480, total: 816))
 JITPoolMeter.note("[jit-pool] pool-mid: third region RX [0x169000000,0x16a000000) (16 MB) between the holes; hole 2 [0x22000000,0x23000000) (16 MB, the main thread's stack) is never handed out either; usable 800 MB of 0x37000000 span")
 JITPoolMeter.note("[jit-pool] pool-mid: WINE_IOS_JIT_HOLE2=1:2 ignored (hole 1 [0x1d000000,0x21000000), pool size 0x37000000)")
 assert(JITPoolMeter.current.holes.count == 2 && JITPoolMeter.text(JITPoolMeter.current) == "JIT 480/800 MB (split)", JITPoolMeter.text(JITPoolMeter.current)!)
@@ -69,7 +73,10 @@ assert 'if self.displayPaused { self.readWhilePaused() } else { self.readAvailab
 assert 'guard fd >= 0, !displayPaused else { return }' not in tail and 'guard pausedTicks >= 4 else { return }' in tail
 handle = store[store.index('private func handleRawLine('):]
 assert handle.index('JITPoolMeter.note(raw)') < handle.index('if suppressed { return }')
-print("PASS: the meter counts with Live logs off")
+lib_swift = (root / 'app/Madeira/Library.swift').read_text(encoding='utf-8')
+metrics_body = lib_swift[lib_swift.index('struct LibraryMetrics: View {'):]
+assert 'Cell(id: "jit", label: "JIT"' in metrics_body and 'model.overlayFields.contains("JIT memory")' in metrics_body
+print("PASS: the meter counts with Live logs off and renders in LibraryMetrics")
 with tempfile.TemporaryDirectory(prefix='madeira-jit-meter-') as directory:
     source = Path(directory) / 'main.swift'; binary = Path(directory) / 'check'
     source.write_text((root / 'app/Madeira/JITPoolMeter.swift').read_text() + '\n' + checks)
