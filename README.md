@@ -130,7 +130,19 @@ containing the iOS work; upstream clones will not build here.
 | Controllers and touch controls | [`docs/CONTROLLERS.md`](docs/CONTROLLERS.md) |
 | Keyboard, mouse and trackpad | [`docs/KEYBOARD_MOUSE.md`](docs/KEYBOARD_MOUSE.md) |
 | Audio and video | [`docs/MEDIA.md`](docs/MEDIA.md) |
+| Branch notes (`fix/ci-media-jit-pool`) | [`docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md`](docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md) |
 | Licensing in detail | [`docs/LICENSING.md`](docs/LICENSING.md) |
+
+## What changed on `fix/ci-media-jit-pool`
+
+This branch focuses on Media Foundation video playback, FEX runtime stability, JIT pool reliability, the in-game performance overlay, and GitHub Actions CI compatibility on `macos-26-intel`:
+
+- **Media Foundation MP4 & DXGI playback:** Enabled 64-bit MP4 playback (`winegstreamer` / VideoToolbox / AudioToolbox), preserved DXGI samples in `mfreadwrite`, fixed `video_processor` flush/write locks, added an ARM64 NEON NV12→RGB fast path, and enabled iOS DXMT shared textures with keyed-mutex + GPU fence synchronization.
+- **FEX freeze & livelock fixes:** Broke the `CodeInvalidationMutex` ↔ `CodeBufferListLock` AB-BA deadlock, skipped internal FEX arena/JIT pool memory notifications, untrapped straddled next 16 KB host pages on cross-page SMC stores, and added a SIMD store fast path (`STR`/`STUR`/`STNP`/`STP`) to avoid backpatch spinlock contention.
+- **JIT pool & performance overlay:** Defaulted `pool-split` to `1` with a `<640 MB` warning gate, guarded the `0x140000000` executable window during placement, and added the missing visible `JIT` cell (`used/total` MB) to `LibraryMetrics` in the in-game overlay.
+- **CI runner support:** Updated `.github/workflows/build.yml` and build scripts to run on `macos-26-intel` with `x86_64` host tool fallbacks.
+
+For full technical details, patch layout, verification results, and known issues, see [`docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md`](docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md).
 
 ## Licensing
 
