@@ -143,12 +143,42 @@ All FEX changes are stored in **`build/fex-patches/`** and applied in order by `
 ## 5. Known Issues & Limitations
 
 1. **iOS ASLR/VM JIT pool sizing:** Even when requesting `896 MB`, iOS VM layout constraints around `[0x119000000, 0x7000000000)` and `VM tag 30` mappings can shrink the contiguous pool to `560–624 MB`. `pool-split = 1` recovers usable space across holes.
-2. **Background `GetData` spin:** After `[metal-bg]` pauses command buffers while Madeira is backgrounded, `d3d11.dll` `GetData` can spin at high CPU until the app returns to the foreground. This does not affect active gameplay.
+2. **Background `GetData` spin:** Mitigated by `build/dxmt-patches/0003-d3d11-getdata-bounded-wait-and-bg-spin.patch` (monotonic `MTLSharedEvent` high-water cache + progressive cooperative backoff in D3D11 `GetData`, disabled via `DXMT_D3D11_GETDATA_BACKOFF=0`).
 3. **`JITPoolMeter` tail reservation accounting:** `JITPoolMeter` parses `used=0x...` from `[jit-pool] image`, `anon RWX`, and `tail EC_CODE` (`head_used=0x...`) lines. It does not currently add `tail_resv` (FEX's top-down code buffer reservations) to the displayed `used` figure.
 
 ---
 
-## 6. Guidelines for AI Agents Working on This Branch
+## 6. Performance & Responsiveness Pass
+
+All submodule optimizations remain strictly in `build/*-patches/` (LF-only, no direct submodule commits).
+
+| Area | File(s) | Change & Rationale |
+|---|---|---|
+| DXMT D3D11 `GetData` | `build/dxmt-patches/0003-d3d11-getdata-bounded-wait-and-bg-spin.patch`, `build/dxmt-patches/README.md` | Caches monotonic `MTLSharedEvent` high-water mark (`CachedSignaledEventSeqId`), short-circuits already-signaled event queries (`TargetEventSeqId` / `QueryState::Signaled`), and adds lock-free progressive cooperative backoff (`yield` on tight polls 5–16, 1–4 ms sleep on sustained stalls, `DXMT_D3D11_GETDATA_BACKOFF=0` disables) to cut active tight polling and background `[metal-bg]` CPU spin. |
+| FEX SMC untrap | `build/fex-patches/0004-windows-ios-coalesce-smc-untrap-syscalls.patch`, `build/fex-patches/README.md` | In `UntrapHostPage`, queries all 4 KB sub-pages of a 16 KB host page under a single `IntervalsLock` shared lock (vs. 4) and coalesces contiguous identical-protection runs into a single `NtProtectVirtualMemory` syscall (vs. up to 4). |
+| Media video decode | `build/ntdll-unix/wg_parser_av_ios.c`, `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Adds contiguous full-plane `memcpy` fast paths (when `!flip` and strides match width), ARM64 NEON chroma interleave/deinterleave (`vst2q_u8`/`vld2q_u8`), 16-pixel half-multiply ARM64 NEON YUV420→RGB (`vst4q_u8`, also covering `I420`/`YV12` in `vproc_convert_frame`), and 2-pixel scalar chroma reuse in `mav_convert_picture`. |
+| Metal commit hot path | `app/Madeira/Winios/MetalBackgroundGate.m` | Uses `_Atomic int mbg_inactive` with an acquire-load lock-free fast path in `mbg_wait` so active gameplay commits skip `pthread_mutex_lock`/`unlock`. |
+| Log tail & store | `app/Madeira/LogTail.swift`, `app/Madeira/LogStore.swift` | Reuses persistent 64 KB `readBuf` and replaces per-line `Data` copy + `removeSubrange` shifting with a single-pass cursor scan in `LogTail`; batches `flushPending()` into a single `@Published entries` assignment and guards `DateFormatter` + cached `stderrIsFile` under `fileLock` in `LogStore`. |
+| Overlay & graph | `app/Madeira/Library.swift` | Batches orange/red spike segments into at most two `Path` strokes in `FrameTimeGraph`, gates `task_info(TASK_VM_INFO)` on `RAM` and `isBatteryMonitoringEnabled` / `batteryLevel` on `Battery` in `LibraryMetrics`, and reserves capacity in `CPUMeter.sample()`. |
+| Host test | `tests/host/check-perf-optimizations.py` | Verifies LF endings, sequential apply+revert for DXMT `0001..0003` and FEX `0001..0004`, media NEON/copy fast paths, and app hot-path optimizations. |
+
+### Verification Results (Linux host)
+- `python3 tests/host/check-perf-optimizations.py`: **PASS**
+- `python3 tests/host/check-fex-freeze-patches.py`: **PASS**
+- `python3 tests/host/check-ios-shared-textures.py`: **PASS**
+- `python3 tests/host/check-overlay-frame-times.py`: **PASS**
+- `python3 tests/host/check-donor-pool.py`: **PASS**
+- `python3 tests/host/check-ci-component-keys.py`: **PASS** (4,119 checks)
+- `python3 tests/host/check-build-inputs.py`: **PASS**
+- `python3 tests/host/check-runtime-components.py`: **PASS** (14/14)
+- `python3 tests/host/check-background-run.py`: **PASS** (Swift compile skipped on Linux)
+- `python3 tests/host/check-wg-parser.py`: **PASS** (ASan/UBSan clean, pixel-checked across `nv12`/`i420`/`yv12`/`yuy2`/`bgrx`/`bgra`/`rgba` and bottom-up)
+- `python3 tests/host/check-jit-pool-meter.py`: Python assertions **PASS** (`swiftc` unavailable on Linux)
+- NEON 13-bit coefficient check (Python): max error <= 1 LSB (`0` for BT.601 full), no `int16`/`int32` overflow.
+
+---
+
+## 7. Guidelines for AI Agents Working on This Branch
 
 - **Never commit directly inside submodules** (`FEX/`, `wine/`, `dxmt/`). Add or update `.patch` files under `build/*-patches/` with LF (`\n`) line endings and ensure `git -C <submodule> status --short` is empty after tests.
 - **Do not regress Media Foundation playback** by stubbing `mfplat.dll`, skipping cutscenes, or patching game assemblies.

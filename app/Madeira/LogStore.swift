@@ -22,6 +22,9 @@ final class LogStore: ObservableObject {
     private var sigToIndex: [String: Int] = [:]
     // Lock for sigToIndex + pending mutations
     private let stateLock = NSLock()
+    // Lock guarding dateFormatter and file append (and cached stderr==file check)
+    private let fileLock = NSLock()
+    private var stderrMatchesFile = false
     // Pending batched diffs to apply on main thread
     private var pendingNew: [LogEntry] = []
     private var pendingUpdates: [(index: Int, count: Int, lastRaw: String, lastTimestamp: Date)] = []
@@ -294,30 +297,32 @@ final class LogStore: ObservableObject {
 
         if newBatch.isEmpty && updateBatch.isEmpty { return }
 
+        var updated = entries
+
         // Apply updates (existing entries: bump count, update timestamp)
         for u in updateBatch {
             // Some indices may have been the -1 sentinel — match by signature
-            if u.index < 0 || u.index >= entries.count { continue }
-            entries[u.index].count += u.count
-            entries[u.index].lastTimestamp = u.lastTimestamp
-            entries[u.index].lastRaw = u.lastRaw
+            if u.index < 0 || u.index >= updated.count { continue }
+            updated[u.index].count += u.count
+            updated[u.index].lastTimestamp = u.lastTimestamp
+            updated[u.index].lastRaw = u.lastRaw
         }
 
         // Apply news: dedup against in-batch sigs (so if 5 same-sig lines
         // arrived in one batch, we get one entry with count=5)
         var batchSigToBatchIdx: [String: Int] = [:]
         var collapsedNew: [LogEntry] = []
-        for var entry in newBatch {
+        for entry in newBatch {
             if let i = batchSigToBatchIdx[entry.signature] {
                 collapsedNew[i].count += 1
                 collapsedNew[i].lastTimestamp = entry.lastTimestamp
                 collapsedNew[i].lastRaw = entry.lastRaw
             } else {
                 // Or against the live entries list (race with this same flush)
-                if let existing = entries.firstIndex(where: { $0.signature == entry.signature }) {
-                    entries[existing].count += 1
-                    entries[existing].lastTimestamp = entry.lastTimestamp
-                    entries[existing].lastRaw = entry.lastRaw
+                if let existing = updated.firstIndex(where: { $0.signature == entry.signature }) {
+                    updated[existing].count += 1
+                    updated[existing].lastTimestamp = entry.lastTimestamp
+                    updated[existing].lastRaw = entry.lastRaw
                     continue
                 }
                 batchSigToBatchIdx[entry.signature] = collapsedNew.count
@@ -331,28 +336,27 @@ final class LogStore: ObservableObject {
         // NSException on the wineserver thread (2026-07-03).
         stateLock.lock()
         for entry in collapsedNew {
-            entries.append(entry)
-            let newIndex = entries.count - 1
+            updated.append(entry)
+            let newIndex = updated.count - 1
             sigToIndex[entry.signature] = newIndex
         }
 
         // Reindex if we evicted
-        if entries.count > maxEntries {
+        if updated.count > maxEntries {
             // Drop oldest by lastTimestamp
-            entries.sort { $0.lastTimestamp < $1.lastTimestamp }
-            let drop = entries.count - maxEntries
-            let removed = entries.prefix(drop).map { $0.signature }
-            entries.removeFirst(drop)
+            updated.sort { $0.lastTimestamp < $1.lastTimestamp }
+            let drop = updated.count - maxEntries
+            let removed = updated.prefix(drop).map { $0.signature }
+            updated.removeFirst(drop)
             for sig in removed { sigToIndex.removeValue(forKey: sig) }
-            // Reindex remaining
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-            // Sort back to insertion order (by firstTimestamp)
-            entries.sort { $0.firstTimestamp < $1.firstTimestamp }
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
+            // Sort back to insertion order (by firstTimestamp) and reindex once
+            updated.sort { $0.firstTimestamp < $1.firstTimestamp }
+            sigToIndex.removeAll(keepingCapacity: true)
+            for (i, e) in updated.enumerated() { sigToIndex[e.signature] = i }
         }
         stateLock.unlock()
+
+        entries = updated
     }
 
     /// Manual clear (used by UI button)
@@ -363,13 +367,18 @@ final class LogStore: ObservableObject {
         pendingUpdates.removeAll()
         stateLock.unlock()
         entries.removeAll()
+        fileLock.lock()
+        stderrMatchesFile = false
         try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
+        fileLock.unlock()
     }
 
     /// Write to file (called from `log()` for Swift-side messages so they
     /// land in the file alongside Wine/FEX output, picked up by the tail
     /// reader).
     private func appendToFile(_ message: String, level: LogEntry.Level = .info) {
+        fileLock.lock()
+        defer { fileLock.unlock() }
         let line = "[\(dateFormatter.string(from: Date()))] [\(level.rawValue)] \(message)\n"
         // Once Wine has pointed stderr at this same file (O_APPEND,
         // WineProcessBridge), write through it. Device logs kept not
@@ -378,9 +387,14 @@ final class LogStore: ObservableObject {
         // one writer that demonstrably works is used. The tail reader already
         // shows stderr lines in the UI, exactly as it showed this file before.
         // MADEIRA_LOG_VIA_STDERR=0 keeps the per-call handle.
-        if Self.viaStderr && Self.stderrIsFile(logFileURL.path) {
-            fputs(line, stderr)
-            return
+        if Self.viaStderr {
+            if !stderrMatchesFile {
+                stderrMatchesFile = Self.stderrIsFile(logFileURL.path)
+            }
+            if stderrMatchesFile {
+                fputs(line, stderr)
+                return
+            }
         }
         if let data = line.data(using: .utf8) {
             if let handle = try? FileHandle(forWritingTo: logFileURL) {

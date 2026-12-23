@@ -1,0 +1,150 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 7b63f755..a5eccd92 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -6,6 +6,12 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#ifndef _WIN32
++#include <thread>
++#endif
+ 
+ namespace dxmt {
+ struct ContextInternalState {
+@@ -440,7 +446,8 @@ public:
+     case D3D11_QUERY_EVENT:
+     case D3D11_QUERY_TIMESTAMP:
+     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
++      auto *ev = static_cast<MTLD3D11EventQuery *>(pAsync);
++      switch (ev->CheckEventState(cmd_queue.CachedSignaledEventSeqId(ev->TargetEventSeqId()))) {
+       case EventState::Pending:
+         break;
+       case EventState::Stall:
+@@ -506,6 +513,60 @@ public:
+       cmd_queue.CurrentFrameStatistics().event_stall++;
+       Flush();
+     }
++    struct GetDataBackoffState {
++      ID3D11Asynchronous *last_query = nullptr;
++      uint32_t same_polls = 0;
++      uint32_t total_polls = 0;
++      uint64_t last_poll_ns = 0;
++    };
++    static thread_local GetDataBackoffState tls_backoff;
++    if (hr != S_FALSE) {
++      tls_backoff.last_query = nullptr;
++      tls_backoff.same_polls = 0;
++      tls_backoff.total_polls = 0;
++      return hr;
++    }
++    static const bool backoff_enabled = [] {
++      const char *v = std::getenv("DXMT_D3D11_GETDATA_BACKOFF");
++      return !v || std::strcmp(v, "0") != 0;
++    }();
++    if (backoff_enabled) {
++      uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
++          std::chrono::steady_clock::now().time_since_epoch()).count();
++      if (!tls_backoff.last_poll_ns || now_ns - tls_backoff.last_poll_ns > 2'000'000ULL) {
++        tls_backoff.same_polls = 0;
++        tls_backoff.total_polls = 0;
++      }
++      tls_backoff.last_poll_ns = now_ns;
++      if (tls_backoff.last_query == pAsync) {
++        if (tls_backoff.same_polls < 1024)
++          tls_backoff.same_polls++;
++      } else {
++        tls_backoff.last_query = pAsync;
++        tls_backoff.same_polls = 1;
++      }
++      if (tls_backoff.total_polls < 1024)
++        tls_backoff.total_polls++;
++
++      uint32_t spin = 0;
++      if (tls_backoff.same_polls > 4)
++        spin = tls_backoff.same_polls;
++      else if (tls_backoff.total_polls > 64)
++        spin = tls_backoff.total_polls - 60;
++
++      if (spin > 0) {
++        if (spin <= 16) {
++          dxmt::this_thread::yield();
++        } else {
++          uint32_t sleep_ms = spin <= 64 ? 1u : 4u;
++#ifdef _WIN32
++          ::Sleep(sleep_ms);
++#else
++          std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
++#endif
++        }
++      }
++    }
+     return hr;
+   }
+ 
+diff --git a/src/d3d11/d3d11_query.hpp b/src/d3d11/d3d11_query.hpp
+index c7ab42cc..3bbbef1f 100644
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -124,6 +124,7 @@ constexpr size_t kEventStallThreshold = 64;
+ struct MTLD3D11EventQuery : public ID3D11Query {
+   virtual void Issue(uint64_t current_seq_id) = 0;
+   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
++  virtual uint64_t TargetEventSeqId() const = 0;
+ };
+ 
+ template <typename DataType>
+@@ -140,9 +141,15 @@ public:
+     stall_counter = 0;
+   }
+ 
++  uint64_t TargetEventSeqId() const override {
++    return state == QueryState::Issued ? should_be_signaled_at : 0;
++  }
++
+   EventState CheckEventState(uint64_t coherent_seq_id) override {
+     if (state == QueryState::Undefined)
+       return EventState::Invalid;
++    if (state == QueryState::Signaled)
++      return EventState::Signaled;
+     if (should_be_signaled_at <= coherent_seq_id) {
+       state = QueryState::Signaled;
+       stall_counter = 0;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 3a0a0bf6..55a33fac 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -213,6 +213,7 @@ private:
+   std::atomic_uint64_t chunk_ongoing = 0;
+   CpuFence cpu_coherent;
+   CpuFence frame_latency_fence_;
++  std::atomic<uint64_t> cached_signaled_event_seq_{0};
+   std::atomic_bool stopped;
+ 
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+@@ -294,6 +295,21 @@ public:
+     return event.signaledValue();
+   };
+ 
++  uint64_t
++  CachedSignaledEventSeqId(uint64_t target_seq) {
++    uint64_t cached = cached_signaled_event_seq_.load(std::memory_order_acquire);
++    if (cached >= target_seq)
++      return cached;
++    uint64_t fresh = event.signaledValue();
++    while (fresh > cached &&
++           !cached_signaled_event_seq_.compare_exchange_weak(
++               cached, fresh, std::memory_order_release, std::memory_order_relaxed)) {
++      if (cached >= fresh)
++        break;
++    }
++    return fresh > cached ? fresh : cached;
++  }
++
+   obj_handle_t GetSharedEventListener() {
+     return shared_event_listener;
+   }

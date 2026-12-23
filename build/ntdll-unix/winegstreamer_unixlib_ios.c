@@ -2058,32 +2058,41 @@ static void vproc_convert_frame( const struct vproc_transform *t,
             int nplanes = (t->in_fmt == VPROC_PIX_NV12) ? 2 : 3;
             int pl;
 
-            for (y = 0; y < h; y++)
-            {
-                UINT32 dy = flip ? (h - 1 - y) : y;
-                memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
-                        src + sp->offset[0] + (size_t)sp->stride[0] * y, copy_y );
-            }
+            if (!flip && sp->stride[0] == dp->stride[0] && copy_y == dp->stride[0])
+                memcpy( dst + dp->offset[0], src + sp->offset[0], (size_t)dp->stride[0] * h );
+            else
+                for (y = 0; y < h; y++)
+                {
+                    UINT32 dy = flip ? (h - 1 - y) : y;
+                    memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
+                            src + sp->offset[0] + (size_t)sp->stride[0] * y, copy_y );
+                }
             for (pl = 1; pl < nplanes; pl++)
             {
-                for (y = 0; y < ch; y++)
-                {
-                    UINT32 dy = flip ? (ch - 1 - y) : y;
-                    memcpy( dst + dp->offset[pl] + (size_t)dp->stride[pl] * dy,
-                            src + sp->offset[pl] + (size_t)sp->stride[pl] * y, copy_uv );
-                }
+                if (!flip && sp->stride[pl] == dp->stride[pl] && copy_uv == dp->stride[pl])
+                    memcpy( dst + dp->offset[pl], src + sp->offset[pl], (size_t)dp->stride[pl] * ch );
+                else
+                    for (y = 0; y < ch; y++)
+                    {
+                        UINT32 dy = flip ? (ch - 1 - y) : y;
+                        memcpy( dst + dp->offset[pl] + (size_t)dp->stride[pl] * dy,
+                                src + sp->offset[pl] + (size_t)sp->stride[pl] * y, copy_uv );
+                    }
             }
             return;
         }
         else
         {
             UINT32 row_bytes = vproc_min_row_bytes( t->in_fmt, w );
-            for (y = 0; y < h; y++)
-            {
-                UINT32 dy = flip ? (h - 1 - y) : y;
-                memcpy( dst + (size_t)dp->stride[0] * dy,
-                        src + (size_t)sp->stride[0] * y, row_bytes );
-            }
+            if (!flip && sp->stride[0] == dp->stride[0] && row_bytes == dp->stride[0])
+                memcpy( dst, src, (size_t)dp->stride[0] * h );
+            else
+                for (y = 0; y < h; y++)
+                {
+                    UINT32 dy = flip ? (h - 1 - y) : y;
+                    memcpy( dst + (size_t)dp->stride[0] * dy,
+                            src + (size_t)sp->stride[0] * y, row_bytes );
+                }
             return;
         }
     }
@@ -2091,12 +2100,24 @@ static void vproc_convert_frame( const struct vproc_transform *t,
     /* Fast path 2: planar/semi-planar YUV 4:2:0 conversions at matching dimensions */
     if (same_size && vproc_is_yuv420( t->in_fmt ) && vproc_is_yuv420( t->out_fmt ))
     {
-        for (y = 0; y < h; y++)
+        if (!flip && sp->stride[0] == dp->stride[0] && w == dp->stride[0])
+            memcpy( dst + dp->offset[0], src + sp->offset[0], (size_t)dp->stride[0] * h );
+        else
+            for (y = 0; y < h; y++)
+            {
+                UINT32 sy = t->in_bottom_up ? (h - 1 - y) : y;
+                UINT32 dy = t->out_bottom_up ? (h - 1 - y) : y;
+                memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
+                        src + sp->offset[0] + (size_t)sp->stride[0] * sy, w );
+            }
+        if (t->in_fmt != VPROC_PIX_NV12 && t->out_fmt != VPROC_PIX_NV12 &&
+            !flip && sp->stride[2] == dp->stride[1] && sp->stride[1] == dp->stride[2] &&
+            cw == dp->stride[1] && cw == dp->stride[2])
         {
-            UINT32 sy = t->in_bottom_up ? (h - 1 - y) : y;
-            UINT32 dy = t->out_bottom_up ? (h - 1 - y) : y;
-            memcpy( dst + dp->offset[0] + (size_t)dp->stride[0] * dy,
-                    src + sp->offset[0] + (size_t)sp->stride[0] * sy, w );
+            /* I420 <-> YV12: contiguous chroma plane swap */
+            memcpy( dst + dp->offset[1], src + sp->offset[2], (size_t)dp->stride[1] * ch );
+            memcpy( dst + dp->offset[2], src + sp->offset[1], (size_t)dp->stride[2] * ch );
+            return;
         }
         for (y = 0; y < ch; y++)
         {
@@ -2109,7 +2130,24 @@ static void vproc_convert_frame( const struct vproc_transform *t,
                 const BYTE *ur = src + sp->offset[u_pl] + (size_t)sp->stride[u_pl] * sy;
                 const BYTE *vr = src + sp->offset[v_pl] + (size_t)sp->stride[v_pl] * sy;
                 BYTE *uvd = dst + dp->offset[1] + (size_t)dp->stride[1] * dy;
-                for (x = 0; x < cw; x++)
+                x = 0;
+#if defined(__aarch64__)
+                for (; x + 16 <= cw; x += 16)
+                {
+                    uint8x16x2_t p;
+                    p.val[0] = vld1q_u8( ur + x );
+                    p.val[1] = vld1q_u8( vr + x );
+                    vst2q_u8( uvd + (size_t)x * 2, p );
+                }
+                for (; x + 8 <= cw; x += 8)
+                {
+                    uint8x8x2_t p;
+                    p.val[0] = vld1_u8( ur + x );
+                    p.val[1] = vld1_u8( vr + x );
+                    vst2_u8( uvd + (size_t)x * 2, p );
+                }
+#endif
+                for (; x < cw; x++)
                 {
                     uvd[2 * x + 0] = ur[x];
                     uvd[2 * x + 1] = vr[x];
@@ -2122,7 +2160,22 @@ static void vproc_convert_frame( const struct vproc_transform *t,
                 const BYTE *uvs = src + sp->offset[1] + (size_t)sp->stride[1] * sy;
                 BYTE *ud = dst + dp->offset[u_pl] + (size_t)dp->stride[u_pl] * dy;
                 BYTE *vd = dst + dp->offset[v_pl] + (size_t)dp->stride[v_pl] * dy;
-                for (x = 0; x < cw; x++)
+                x = 0;
+#if defined(__aarch64__)
+                for (; x + 16 <= cw; x += 16)
+                {
+                    uint8x16x2_t p = vld2q_u8( uvs + (size_t)x * 2 );
+                    vst1q_u8( ud + x, p.val[0] );
+                    vst1q_u8( vd + x, p.val[1] );
+                }
+                for (; x + 8 <= cw; x += 8)
+                {
+                    uint8x8x2_t p = vld2_u8( uvs + (size_t)x * 2 );
+                    vst1_u8( ud + x, p.val[0] );
+                    vst1_u8( vd + x, p.val[1] );
+                }
+#endif
+                for (; x < cw; x++)
                 {
                     ud[x] = uvs[2 * x + 0];
                     vd[x] = uvs[2 * x + 1];
@@ -2164,6 +2217,7 @@ static void vproc_convert_frame( const struct vproc_transform *t,
         int16x4_t v_kbu  = vdup_n_s16( n_bu );
         int32x4_t v_bias = vdupq_n_s32( 1 << 12 );
         uint8x8_t v_ff   = vdup_n_u8( 0xff );
+        uint8x16_t v_ffq = vdupq_n_u8( 0xff );
 #endif
         for (y = 0; y < h; y++)
         {
@@ -2180,6 +2234,47 @@ static void vproc_convert_frame( const struct vproc_transform *t,
 #if defined(__aarch64__)
                 if (bpp == 4)
                 {
+                    for (; x + 16 <= w; x += 16)
+                    {
+                        uint8x16_t y16 = vld1q_u8( yr + x );
+                        uint8x8x2_t uv8 = vld2_u8( uvr + x );
+                        int16x8_t du16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( uv8.val[0] ) ), v_128 );
+                        int16x8_t dv16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( uv8.val[1] ) ), v_128 );
+
+                        int32x4_t crv_lo  = vmull_s16( vget_low_s16( dv16 ), v_krv );
+                        int32x4_t crv_hi  = vmull_s16( vget_high_s16( dv16 ), v_krv );
+                        int32x4_t cguv_lo = vmlal_s16( vmull_s16( vget_low_s16( du16 ), v_kgu ), vget_low_s16( dv16 ), v_kgv );
+                        int32x4_t cguv_hi = vmlal_s16( vmull_s16( vget_high_s16( du16 ), v_kgu ), vget_high_s16( dv16 ), v_kgv );
+                        int32x4_t cbu_lo  = vmull_s16( vget_low_s16( du16 ), v_kbu );
+                        int32x4_t cbu_hi  = vmull_s16( vget_high_s16( du16 ), v_kbu );
+
+                        int16x8_t dy_lo = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_low_u8( y16 ) ) ), v_yoff );
+                        int16x8_t dy_hi = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_high_u8( y16 ) ) ), v_yoff );
+                        int32x4_t y0 = vmlal_s16( v_bias, vget_low_s16( dy_lo ), v_ky );
+                        int32x4_t y1 = vmlal_s16( v_bias, vget_high_s16( dy_lo ), v_ky );
+                        int32x4_t y2 = vmlal_s16( v_bias, vget_low_s16( dy_hi ), v_ky );
+                        int32x4_t y3 = vmlal_s16( v_bias, vget_high_s16( dy_hi ), v_ky );
+
+                        int32x4_t crv0 = vzip1q_s32( crv_lo, crv_lo ), crv1 = vzip2q_s32( crv_lo, crv_lo );
+                        int32x4_t crv2 = vzip1q_s32( crv_hi, crv_hi ), crv3 = vzip2q_s32( crv_hi, crv_hi );
+                        int32x4_t cgu0 = vzip1q_s32( cguv_lo, cguv_lo ), cgu1 = vzip2q_s32( cguv_lo, cguv_lo );
+                        int32x4_t cgu2 = vzip1q_s32( cguv_hi, cguv_hi ), cgu3 = vzip2q_s32( cguv_hi, cguv_hi );
+                        int32x4_t cbu0 = vzip1q_s32( cbu_lo, cbu_lo ), cbu1 = vzip2q_s32( cbu_lo, cbu_lo );
+                        int32x4_t cbu2 = vzip1q_s32( cbu_hi, cbu_hi ), cbu3 = vzip2q_s32( cbu_hi, cbu_hi );
+
+                        uint8x16x4_t px;
+                        px.val[ri] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, crv0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, crv1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, crv2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, crv3 ), 13 ) ) ) );
+                        px.val[1] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y0, cgu0 ), 13 ), vqshrn_n_s32( vsubq_s32( y1, cgu1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y2, cgu2 ), 13 ), vqshrn_n_s32( vsubq_s32( y3, cgu3 ), 13 ) ) ) );
+                        px.val[bi] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, cbu0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, cbu1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, cbu2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, cbu3 ), 13 ) ) ) );
+                        px.val[3] = v_ffq;
+                        vst4q_u8( drow + (size_t)x * 4, px );
+                    }
                     for (; x + 8 <= w; x += 8)
                     {
                         uint8x8_t y8  = vld1_u8( yr + x );
@@ -2246,7 +2341,55 @@ static void vproc_convert_frame( const struct vproc_transform *t,
                 int v_pl = 3 - u_pl;
                 const BYTE *ur = src + sp->offset[u_pl] + (size_t)sp->stride[u_pl] * cy;
                 const BYTE *vr = src + sp->offset[v_pl] + (size_t)sp->stride[v_pl] * cy;
-                for (x = 0; x + 1 < w; x += 2)
+                x = 0;
+#if defined(__aarch64__)
+                if (bpp == 4)
+                {
+                    for (; x + 16 <= w; x += 16)
+                    {
+                        uint8x16_t y16 = vld1q_u8( yr + x );
+                        uint8x8_t u8 = vld1_u8( ur + x / 2 );
+                        uint8x8_t v8 = vld1_u8( vr + x / 2 );
+                        int16x8_t du16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( u8 ) ), v_128 );
+                        int16x8_t dv16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( v8 ) ), v_128 );
+
+                        int32x4_t crv_lo  = vmull_s16( vget_low_s16( dv16 ), v_krv );
+                        int32x4_t crv_hi  = vmull_s16( vget_high_s16( dv16 ), v_krv );
+                        int32x4_t cguv_lo = vmlal_s16( vmull_s16( vget_low_s16( du16 ), v_kgu ), vget_low_s16( dv16 ), v_kgv );
+                        int32x4_t cguv_hi = vmlal_s16( vmull_s16( vget_high_s16( du16 ), v_kgu ), vget_high_s16( dv16 ), v_kgv );
+                        int32x4_t cbu_lo  = vmull_s16( vget_low_s16( du16 ), v_kbu );
+                        int32x4_t cbu_hi  = vmull_s16( vget_high_s16( du16 ), v_kbu );
+
+                        int16x8_t dy_lo = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_low_u8( y16 ) ) ), v_yoff );
+                        int16x8_t dy_hi = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_high_u8( y16 ) ) ), v_yoff );
+                        int32x4_t y0 = vmlal_s16( v_bias, vget_low_s16( dy_lo ), v_ky );
+                        int32x4_t y1 = vmlal_s16( v_bias, vget_high_s16( dy_lo ), v_ky );
+                        int32x4_t y2 = vmlal_s16( v_bias, vget_low_s16( dy_hi ), v_ky );
+                        int32x4_t y3 = vmlal_s16( v_bias, vget_high_s16( dy_hi ), v_ky );
+
+                        int32x4_t crv0 = vzip1q_s32( crv_lo, crv_lo ), crv1 = vzip2q_s32( crv_lo, crv_lo );
+                        int32x4_t crv2 = vzip1q_s32( crv_hi, crv_hi ), crv3 = vzip2q_s32( crv_hi, crv_hi );
+                        int32x4_t cgu0 = vzip1q_s32( cguv_lo, cguv_lo ), cgu1 = vzip2q_s32( cguv_lo, cguv_lo );
+                        int32x4_t cgu2 = vzip1q_s32( cguv_hi, cguv_hi ), cgu3 = vzip2q_s32( cguv_hi, cguv_hi );
+                        int32x4_t cbu0 = vzip1q_s32( cbu_lo, cbu_lo ), cbu1 = vzip2q_s32( cbu_lo, cbu_lo );
+                        int32x4_t cbu2 = vzip1q_s32( cbu_hi, cbu_hi ), cbu3 = vzip2q_s32( cbu_hi, cbu_hi );
+
+                        uint8x16x4_t px;
+                        px.val[ri] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, crv0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, crv1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, crv2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, crv3 ), 13 ) ) ) );
+                        px.val[1] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y0, cgu0 ), 13 ), vqshrn_n_s32( vsubq_s32( y1, cgu1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y2, cgu2 ), 13 ), vqshrn_n_s32( vsubq_s32( y3, cgu3 ), 13 ) ) ) );
+                        px.val[bi] = vcombine_u8(
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, cbu0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, cbu1 ), 13 ) ) ),
+                            vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, cbu2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, cbu3 ), 13 ) ) ) );
+                        px.val[3] = v_ffq;
+                        vst4q_u8( drow + (size_t)x * 4, px );
+                    }
+                }
+#endif
+                for (; x + 1 < w; x += 2)
                 {
                     int du = ur[x / 2] - 128, dv = vr[x / 2] - 128;
                     int crv = c.rv * dv, cguv = c.gu * du + c.gv * dv, cbu = c.bu * du;

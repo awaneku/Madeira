@@ -103,6 +103,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -1807,19 +1810,43 @@ static void mav_convert_picture( struct mav_stream *s, const struct mav_vplanes 
     switch (s->vout.fmt)
     {
     case MAV_PIX_NV12:
-        for (y = 0; y < ch; y++) memcpy( DST_ROW( 0, y, h ), src->y + (size_t)y * src->y_stride, cw );
-        for (y = 0; y < cch; y++) memcpy( DST_ROW( 1, y, l->chroma_height ), src->uv + (size_t)y * src->uv_stride, ccw * 2 );
+        if (!flip && src->y_stride == l->stride[0] && cw == l->stride[0])
+            memcpy( dst + l->offset[0], src->y, (size_t)l->stride[0] * ch );
+        else
+            for (y = 0; y < ch; y++) memcpy( DST_ROW( 0, y, h ), src->y + (size_t)y * src->y_stride, cw );
+        if (!flip && src->uv_stride == l->stride[1] && ccw * 2 == l->stride[1])
+            memcpy( dst + l->offset[1], src->uv, (size_t)l->stride[1] * cch );
+        else
+            for (y = 0; y < cch; y++) memcpy( DST_ROW( 1, y, l->chroma_height ), src->uv + (size_t)y * src->uv_stride, ccw * 2 );
         break;
     case MAV_PIX_I420:
     case MAV_PIX_YV12:
     {
         int u_plane = s->vout.fmt == MAV_PIX_I420 ? 1 : 2, v_plane = 3 - u_plane;
-        for (y = 0; y < ch; y++) memcpy( DST_ROW( 0, y, h ), src->y + (size_t)y * src->y_stride, cw );
+        if (!flip && src->y_stride == l->stride[0] && cw == l->stride[0])
+            memcpy( dst + l->offset[0], src->y, (size_t)l->stride[0] * ch );
+        else
+            for (y = 0; y < ch; y++) memcpy( DST_ROW( 0, y, h ), src->y + (size_t)y * src->y_stride, cw );
         for (y = 0; y < cch; y++)
         {
             const uint8_t *uv = src->uv + (size_t)y * src->uv_stride;
             uint8_t *u = DST_ROW( u_plane, y, l->chroma_height ), *v = DST_ROW( v_plane, y, l->chroma_height );
-            for (x = 0; x < ccw; x++)
+            x = 0;
+#if defined(__aarch64__)
+            for (; x + 16 <= ccw; x += 16)
+            {
+                uint8x16x2_t p = vld2q_u8( uv + (size_t)x * 2 );
+                vst1q_u8( u + x, p.val[0] );
+                vst1q_u8( v + x, p.val[1] );
+            }
+            for (; x + 8 <= ccw; x += 8)
+            {
+                uint8x8x2_t p = vld2_u8( uv + (size_t)x * 2 );
+                vst1_u8( u + x, p.val[0] );
+                vst1_u8( v + x, p.val[1] );
+            }
+#endif
+            for (; x < ccw; x++)
             {
                 u[x] = uv[2 * x];
                 v[x] = uv[2 * x + 1];
@@ -1848,14 +1875,122 @@ static void mav_convert_picture( struct mav_stream *s, const struct mav_vplanes 
         struct mav_yuv_coefs c;
         int ri = s->vout.fmt == MAV_PIX_RGBA ? 0 : 2, bi = 2 - ri;
         mav_yuv_coefs( s->bt709, src->full_range, &c );
+#if defined(__aarch64__)
+        int16_t n_y  = (int16_t)((c.y  + 4) >> 3);
+        int16_t n_rv = (int16_t)((c.rv + 4) >> 3);
+        int16_t n_gu = (int16_t)((c.gu + 4) >> 3);
+        int16_t n_gv = (int16_t)((c.gv + 4) >> 3);
+        int16_t n_bu = (int16_t)((c.bu + 4) >> 3);
+        int16x8_t v_yoff = vdupq_n_s16( (int16_t)c.yoff );
+        int16x8_t v_128  = vdupq_n_s16( 128 );
+        int16x4_t v_ky   = vdup_n_s16( n_y );
+        int16x4_t v_krv  = vdup_n_s16( n_rv );
+        int16x4_t v_kgu  = vdup_n_s16( n_gu );
+        int16x4_t v_kgv  = vdup_n_s16( n_gv );
+        int16x4_t v_kbu  = vdup_n_s16( n_bu );
+        int32x4_t v_bias = vdupq_n_s32( 1 << 12 );
+        uint8x8_t v_ff   = vdup_n_u8( 0xff );
+        uint8x16_t v_ffq = vdupq_n_u8( 0xff );
+#endif
         for (y = 0; y < ch; y++)
         {
             const uint8_t *yr = src->y + (size_t)y * src->y_stride, *uv = src->uv + (size_t)(y / 2) * src->uv_stride;
             uint8_t *o = DST_ROW( 0, y, h );
-            for (x = 0; x < cw; x++)
+            x = 0;
+#if defined(__aarch64__)
+            for (; x + 16 <= cw; x += 16)
+            {
+                uint8x16_t y16 = vld1q_u8( yr + x );
+                uint8x8x2_t uv8 = vld2_u8( uv + x );
+                int16x8_t du16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( uv8.val[0] ) ), v_128 );
+                int16x8_t dv16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( uv8.val[1] ) ), v_128 );
+
+                int32x4_t crv_lo  = vmull_s16( vget_low_s16( dv16 ), v_krv );
+                int32x4_t crv_hi  = vmull_s16( vget_high_s16( dv16 ), v_krv );
+                int32x4_t cguv_lo = vmlal_s16( vmull_s16( vget_low_s16( du16 ), v_kgu ), vget_low_s16( dv16 ), v_kgv );
+                int32x4_t cguv_hi = vmlal_s16( vmull_s16( vget_high_s16( du16 ), v_kgu ), vget_high_s16( dv16 ), v_kgv );
+                int32x4_t cbu_lo  = vmull_s16( vget_low_s16( du16 ), v_kbu );
+                int32x4_t cbu_hi  = vmull_s16( vget_high_s16( du16 ), v_kbu );
+
+                int16x8_t dy_lo = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_low_u8( y16 ) ) ), v_yoff );
+                int16x8_t dy_hi = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vget_high_u8( y16 ) ) ), v_yoff );
+                int32x4_t y0 = vmlal_s16( v_bias, vget_low_s16( dy_lo ), v_ky );
+                int32x4_t y1 = vmlal_s16( v_bias, vget_high_s16( dy_lo ), v_ky );
+                int32x4_t y2 = vmlal_s16( v_bias, vget_low_s16( dy_hi ), v_ky );
+                int32x4_t y3 = vmlal_s16( v_bias, vget_high_s16( dy_hi ), v_ky );
+
+                int32x4_t crv0 = vzip1q_s32( crv_lo, crv_lo ), crv1 = vzip2q_s32( crv_lo, crv_lo );
+                int32x4_t crv2 = vzip1q_s32( crv_hi, crv_hi ), crv3 = vzip2q_s32( crv_hi, crv_hi );
+                int32x4_t cgu0 = vzip1q_s32( cguv_lo, cguv_lo ), cgu1 = vzip2q_s32( cguv_lo, cguv_lo );
+                int32x4_t cgu2 = vzip1q_s32( cguv_hi, cguv_hi ), cgu3 = vzip2q_s32( cguv_hi, cguv_hi );
+                int32x4_t cbu0 = vzip1q_s32( cbu_lo, cbu_lo ), cbu1 = vzip2q_s32( cbu_lo, cbu_lo );
+                int32x4_t cbu2 = vzip1q_s32( cbu_hi, cbu_hi ), cbu3 = vzip2q_s32( cbu_hi, cbu_hi );
+
+                uint8x16x4_t px;
+                px.val[ri] = vcombine_u8(
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, crv0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, crv1 ), 13 ) ) ),
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, crv2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, crv3 ), 13 ) ) ) );
+                px.val[1] = vcombine_u8(
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y0, cgu0 ), 13 ), vqshrn_n_s32( vsubq_s32( y1, cgu1 ), 13 ) ) ),
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vsubq_s32( y2, cgu2 ), 13 ), vqshrn_n_s32( vsubq_s32( y3, cgu3 ), 13 ) ) ) );
+                px.val[bi] = vcombine_u8(
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y0, cbu0 ), 13 ), vqshrn_n_s32( vaddq_s32( y1, cbu1 ), 13 ) ) ),
+                    vqmovun_s16( vcombine_s16( vqshrn_n_s32( vaddq_s32( y2, cbu2 ), 13 ), vqshrn_n_s32( vaddq_s32( y3, cbu3 ), 13 ) ) ) );
+                px.val[3] = v_ffq;
+                vst4q_u8( o + (size_t)x * 4, px );
+            }
+            for (; x + 8 <= cw; x += 8)
+            {
+                uint8x8_t y8  = vld1_u8( yr + x );
+                uint8x8_t uv8 = vld1_u8( uv + x );
+                uint8x8_t u8  = vtrn1_u8( uv8, uv8 );
+                uint8x8_t v8  = vtrn2_u8( uv8, uv8 );
+                int16x8_t dy16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( y8 ) ), v_yoff );
+                int16x8_t du16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( u8 ) ), v_128 );
+                int16x8_t dv16 = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( v8 ) ), v_128 );
+
+                int32x4_t y_lo = vmlal_s16( v_bias, vget_low_s16( dy16 ), v_ky );
+                int32x4_t y_hi = vmlal_s16( v_bias, vget_high_s16( dy16 ), v_ky );
+
+                int32x4_t r_lo = vmlal_s16( y_lo, vget_low_s16( dv16 ), v_krv );
+                int32x4_t r_hi = vmlal_s16( y_hi, vget_high_s16( dv16 ), v_krv );
+
+                int32x4_t g_lo = vmlsl_s16( vmlsl_s16( y_lo, vget_low_s16( du16 ), v_kgu ), vget_low_s16( dv16 ), v_kgv );
+                int32x4_t g_hi = vmlsl_s16( vmlsl_s16( y_hi, vget_high_s16( du16 ), v_kgu ), vget_high_s16( dv16 ), v_kgv );
+
+                int32x4_t b_lo = vmlal_s16( y_lo, vget_low_s16( du16 ), v_kbu );
+                int32x4_t b_hi = vmlal_s16( y_hi, vget_high_s16( du16 ), v_kbu );
+
+                uint8x8x4_t px;
+                px.val[ri] = vqmovun_s16( vcombine_s16( vqshrn_n_s32( r_lo, 13 ), vqshrn_n_s32( r_hi, 13 ) ) );
+                px.val[1]  = vqmovun_s16( vcombine_s16( vqshrn_n_s32( g_lo, 13 ), vqshrn_n_s32( g_hi, 13 ) ) );
+                px.val[bi] = vqmovun_s16( vcombine_s16( vqshrn_n_s32( b_lo, 13 ), vqshrn_n_s32( b_hi, 13 ) ) );
+                px.val[3]  = v_ff;
+                vst4_u8( o + (size_t)x * 4, px );
+            }
+#endif
+            for (; x + 1 < cw; x += 2)
+            {
+                int du = uv[x] - 128, dv = uv[x + 1] - 128;
+                int crv = c.rv * dv, cguv = c.gu * du + c.gv * dv, cbu = c.bu * du;
+                int y0 = (yr[x] - c.yoff) * c.y + 32768;
+                int y1 = (yr[x + 1] - c.yoff) * c.y + 32768;
+                uint8_t *p0 = o + (size_t)x * 4, *p1 = p0 + 4;
+
+                p0[ri] = mav_clip8( (y0 + crv) >> 16 );
+                p0[1]  = mav_clip8( (y0 - cguv) >> 16 );
+                p0[bi] = mav_clip8( (y0 + cbu) >> 16 );
+                p0[3]  = 0xff;
+
+                p1[ri] = mav_clip8( (y1 + crv) >> 16 );
+                p1[1]  = mav_clip8( (y1 - cguv) >> 16 );
+                p1[bi] = mav_clip8( (y1 + cbu) >> 16 );
+                p1[3]  = 0xff;
+            }
+            if (x < cw)
             {
                 int yy = (yr[x] - c.yoff) * c.y + 32768;
-                int u = uv[(x & ~1u)] - 128, v = uv[(x & ~1u) + 1] - 128;
+                int u = uv[x] - 128, v = uv[x + 1] - 128;
                 o[4 * x + ri] = mav_clip8( (yy + c.rv * v) >> 16 );
                 o[4 * x + 1] = mav_clip8( (yy - c.gu * u - c.gv * v) >> 16 );
                 o[4 * x + bi] = mav_clip8( (yy + c.bu * u) >> 16 );

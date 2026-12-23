@@ -6204,11 +6204,24 @@ struct FrameTimeGraph: View {
                     context.stroke(outline, with: .color(.primary.opacity(0.85)), lineWidth: max(1, scale))
                     // Spikes: frames over twice the median, marked in orange (red over 100 ms) with colours on.
                     if colours {
-                        for s in steps where s.v > max(median * 2, 25) {
-                            var spike = Path(); spike.move(to: CGPoint(x: s.x0, y: y(s.v))); spike.addLine(to: CGPoint(x: s.x1, y: y(s.v)))
-                            spike.move(to: CGPoint(x: s.x0, y: y(s.v))); spike.addLine(to: CGPoint(x: s.x0, y: h))
-                            context.stroke(spike, with: .color(s.v > 100 ? .red : .orange), lineWidth: max(1.5, scale * 1.5))
+                        var orangeSpikes = Path(), redSpikes = Path()
+                        var hasOrange = false, hasRed = false
+                        let threshold = max(median * 2, 25)
+                        for s in steps where s.v > threshold {
+                            let sy = y(s.v)
+                            if s.v > 100 {
+                                redSpikes.move(to: CGPoint(x: s.x0, y: sy)); redSpikes.addLine(to: CGPoint(x: s.x1, y: sy))
+                                redSpikes.move(to: CGPoint(x: s.x0, y: sy)); redSpikes.addLine(to: CGPoint(x: s.x0, y: h))
+                                hasRed = true
+                            } else {
+                                orangeSpikes.move(to: CGPoint(x: s.x0, y: sy)); orangeSpikes.addLine(to: CGPoint(x: s.x1, y: sy))
+                                orangeSpikes.move(to: CGPoint(x: s.x0, y: sy)); orangeSpikes.addLine(to: CGPoint(x: s.x0, y: h))
+                                hasOrange = true
+                            }
                         }
+                        let spikeWidth = max(1.5, scale * 1.5)
+                        if hasOrange { context.stroke(orangeSpikes, with: .color(.orange), lineWidth: spikeWidth) }
+                        if hasRed { context.stroke(redSpikes, with: .color(.red), lineWidth: spikeWidth) }
                     }
                 }
                 Text(top >= 1000 ? String(format: "%.0f s", top / 1000) : String(format: "%.0f ms", top))
@@ -6427,12 +6440,14 @@ struct LibraryMetrics: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(parts.joined(separator: ", "))
             .onAppear {
-                lastCount = madeira_shown_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
+                lastCount = madeira_shown_frame_count(); lastTime = Date()
+                UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")
                 applyGPUMeter()
                 jitPool = JITPoolMeter.current
             }
             .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
             .onChange(of: model.overlayFields) { _, _ in
+                UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")
                 applyGPUMeter()
                 if model.overlayFields.contains("JIT memory") { jitPool = JITPoolMeter.current }
             }
@@ -6447,10 +6462,14 @@ struct LibraryMetrics: View {
                 // 0.1% needs more frames: thirty seconds (the ring holds 2048).
                 if model.overlayFields.contains("0.1% lows") { pointOneLow = FrameTimes.pointOnePercentLow(FrameTimes.read(windowMs: 30_000).intervals) }
                 if model.overlayFields.contains("Frame time") { frameMs = FrameTimes.current(windowMs: UInt32(max(0.5, refresh) * 1000)) }
-                var info = task_vm_info_data_t(); var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-                let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size) } }
-                if result == KERN_SUCCESS { memory = Int(info.phys_footprint / 1048576) }
-                battery = UIDevice.current.batteryLevel < 0 ? -1 : Int(UIDevice.current.batteryLevel * 100)
+                if model.overlayFields.contains("RAM") {
+                    var info = task_vm_info_data_t(); var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+                    let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size) } }
+                    if result == KERN_SUCCESS { memory = Int(info.phys_footprint / 1048576) }
+                }
+                if model.overlayFields.contains("Battery") {
+                    battery = UIDevice.current.batteryLevel < 0 ? -1 : Int(UIDevice.current.batteryLevel * 100)
+                }
                 let state = ProcessInfo.processInfo.thermalState
                 if state != thermal {
                     LogStore.shared.log("[thermal] \(DeviceLoadDiagnostics.thermalName(thermal)) -> \(DeviceLoadDiagnostics.thermalName(state)) at \(String(format: "%.0f", fps)) FPS")
@@ -6539,6 +6558,7 @@ final class CPUMeter {
         }
         let wall = CACurrentMediaTime()
         var now: [UInt64: Double] = [:]
+        now.reserveCapacity(Int(count))
         var sum = 0.0, top = 0.0
         for i in 0..<Int(count) {
             let thread = list[i]

@@ -1,0 +1,50 @@
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3d8f9cf7b..d878cf07f 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -592,20 +592,34 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   }
+ 
+   auto UntrapHostPage = [&](uint64_t TrapPage) {
+-    // MADEIRA 16K traps: every RWX 4 KB page of the host page, each with its own untrap protection.
+-    for (uint64_t Page = TrapPage; Page < TrapPage + MADEIRA_TRAP_PAGE_SIZE; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+-      ULONG PageUntrapProt = 0;
+-      {
+-        std::shared_lock Lock(IntervalsLock);
+-        if (!RWXIntervals.Query(Page).Enclosed) {
+-          continue;
++    // MADEIRA 16K traps: query all 4 KB sub-pages under a single IntervalsLock acquisition,
++    // then coalesce contiguous runs sharing the same untrap protection into one syscall.
++    constexpr size_t SubPages = MADEIRA_TRAP_PAGE_SIZE / FEXCore::Utils::FEX_PAGE_SIZE;
++    ULONG Prots[SubPages] {};
++    {
++      std::shared_lock Lock(IntervalsLock);
++      for (size_t j = 0; j < SubPages; ++j) {
++        const uint64_t Page = TrapPage + j * FEXCore::Utils::FEX_PAGE_SIZE;
++        if (RWXIntervals.Query(Page).Enclosed) {
++          Prots[j] = GetUntrapProt(Page);
+         }
+-        PageUntrapProt = GetUntrapProt(Page);
++      }
++    }
++    for (size_t j = 0; j < SubPages; ) {
++      if (!Prots[j]) {
++        ++j;
++        continue;
++      }
++      const ULONG Prot = Prots[j];
++      size_t RunEnd = j + 1;
++      while (RunEnd < SubPages && Prots[RunEnd] == Prot) {
++        ++RunEnd;
+       }
+       ULONG TmpProt;
+-      void* TmpAddress = reinterpret_cast<void*>(Page);
+-      SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, PageUntrapProt, &TmpProt);
++      void* TmpAddress = reinterpret_cast<void*>(TrapPage + j * FEXCore::Utils::FEX_PAGE_SIZE);
++      SIZE_T TmpSize = (RunEnd - j) * FEXCore::Utils::FEX_PAGE_SIZE;
++      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt);
++      j = RunEnd;
+     }
+   };
+ 

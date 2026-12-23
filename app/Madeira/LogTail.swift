@@ -11,6 +11,7 @@ final class LogTail {
     private var pollTimer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.madeira.logtail", qos: .utility)
     private var lineBuffer = Data()
+    private var readBuf = [UInt8](repeating: 0, count: 64 * 1024)
     private var lastSize: off_t = 0
     private var displayPaused = false
     /// Poll ticks since the last read while the display is paused.
@@ -116,24 +117,30 @@ final class LogTail {
 
     private func readAvailable() {
         guard fd >= 0 else { return }
-        var buf = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
-            let n = buf.withUnsafeMutableBytes { ptr in
+            let n = readBuf.withUnsafeMutableBytes { ptr in
                 read(fd, ptr.baseAddress, ptr.count)
             }
             if n <= 0 { break }
-            lineBuffer.append(contentsOf: buf[0..<n])
+            lineBuffer.append(contentsOf: readBuf[0..<n])
             flushLines()
         }
     }
 
     private func flushLines() {
-        while let nlIdx = lineBuffer.firstIndex(of: 0x0A) {
-            let lineData = lineBuffer.prefix(nlIdx)
-            lineBuffer.removeSubrange(0...nlIdx)
-            if let line = String(data: Data(lineData), encoding: .utf8),
-               !line.isEmpty {
+        var cursor = lineBuffer.startIndex
+        while let nlIdx = lineBuffer[cursor...].firstIndex(of: 0x0A) {
+            let slice = lineBuffer[cursor..<nlIdx]
+            if !slice.isEmpty, let line = String(bytes: slice, encoding: .utf8) {
                 onLine(line)
+            }
+            cursor = lineBuffer.index(after: nlIdx)
+        }
+        if cursor > lineBuffer.startIndex {
+            if cursor == lineBuffer.endIndex {
+                lineBuffer.removeAll(keepingCapacity: true)
+            } else {
+                lineBuffer.removeSubrange(lineBuffer.startIndex..<cursor)
             }
         }
         // Don't let the buffer grow unbounded if a single "line" is huge

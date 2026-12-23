@@ -27,6 +27,7 @@
 #import <objc/runtime.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -34,7 +35,7 @@
 
 static pthread_mutex_t mbg_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mbg_cond = PTHREAD_COND_INITIALIZER;
-static int mbg_inactive;
+static _Atomic int mbg_inactive;
 static unsigned mbg_logged;
 
 static Class mbg_class[MBG_CLASSES];
@@ -43,12 +44,14 @@ static int mbg_count;
 
 static void mbg_set(int inactive) {
     pthread_mutex_lock(&mbg_lock);
-    mbg_inactive = inactive;
+    atomic_store_explicit(&mbg_inactive, inactive, memory_order_release);
     pthread_cond_broadcast(&mbg_cond);
     pthread_mutex_unlock(&mbg_lock);
 }
 
 static void mbg_wait(void) {
+    if (__builtin_expect(!atomic_load_explicit(&mbg_inactive, memory_order_acquire), 1))
+        return;
     pthread_mutex_lock(&mbg_lock);
     if (mbg_inactive) {
         struct timespec t0, t1;
