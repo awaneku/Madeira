@@ -345,6 +345,13 @@ static void ios_regflush_request(void)
  * direct request (ios_srv_direct_call) is counted the same way. current is thread. */
 static void ios_req_census( struct thread *thread, enum request req )
 {
+    static int census_enabled = -1;
+    if (census_enabled < 0)
+    {
+        const char *v = getenv( "MADEIRA_REQ_CENSUS" );
+        census_enabled = v && v[0] == '1';
+    }
+    if (!census_enabled) return;
     /* ml1055: which requests. With the JIT no longer thrashing, ~16% of running
      * CPU samples sit in the client/server pipe read; the mix decides whether an
      * in-process fast path for waits is worth building. Request numbers map to

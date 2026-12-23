@@ -1173,72 +1173,6 @@ static int mad_airconv_convert(struct madeira_ir_convert_args *a,
     memset(&refl, 0, sizeof refl);
     a->ret_backend = MADEIRA_IR_BACKEND_AIRCONV;
 
-    if (SM50Initialize(bc, bclen, &shader, &refl, &err) != 0) {
-        char msg[192] = {0};
-        if (err) { SM50GetErrorMessage(err, msg, sizeof msg); SM50FreeError(err); }
-        snprintf(a->ret_note, sizeof a->ret_note, "sm5 parse: %s", msg[0] ? msg : "(no message)");
-        return MADEIRA_IR_BAD_DXIL;
-    }
-
-    a->ret_cb_table_bind  = refl.ConstanttBufferTableBindIndex;   /* the header's spelling */
-    a->ret_arg_table_bind = refl.ArgumentBufferBindIndex;
-    a->ret_arg_qwords     = refl.ArgumentTableQwords;
-    a->ret_tg_size[0] = refl.ThreadgroupSize[0];
-    a->ret_tg_size[1] = refl.ThreadgroupSize[1];
-    a->ret_tg_size[2] = refl.ThreadgroupSize[2];
-
-    uint32_t n = SM50GetRangeInfo(shader, ranges, MADEIRA_IR_AIR_RANGE_MAX);
-    a->ret_air_nranges = n;
-    if (n > MADEIRA_IR_AIR_RANGE_MAX) {
-        snprintf(a->ret_note, sizeof a->ret_note,
-                 "%u declaration ranges, this build carries %u", n, MADEIRA_IR_AIR_RANGE_MAX);
-        status = MADEIRA_IR_TOO_MANY_RANGES;
-        goto done;
-    }
-
-    /* Refuse what the compiler would silently get wrong. Its resource-lookup
-     * callbacks take the dynamic index and discard it ("ignore index in
-     * SM 5.0"), so a multi-element or unbounded range collapses to its first
-     * descriptor -- wrong data, no diagnostic. A register space other than 0
-     * is refused too unless dxbc-register-spaces is on (mad_dxbc_spaces).
-     * Named refusal, never a silent collapse. */
-    for (uint32_t i = 0; i < n; i++) {
-        static const char *cls[4] = { "b", "s", "t", "u" };
-        uint32_t ty = (uint32_t)ranges[i].Type;
-        const char *c = ty < 4 ? cls[ty] : "?";
-        if (ranges[i].RangeSize != 1) {
-            snprintf(a->ret_note, sizeof a->ret_note,
-                     "%s%u space %u is a range of %u (only singletons are mapped)",
-                     c, ranges[i].LowerBound, ranges[i].RegisterSpace, ranges[i].RangeSize);
-            status = MADEIRA_IR_UNSUPPORTED_RANGE;
-            goto done;
-        }
-        if (ranges[i].RegisterSpace != 0 && !mad_dxbc_spaces()) {
-            snprintf(a->ret_note, sizeof a->ret_note,
-                     "%s%u is in register space %u (only space 0 is mapped; "
-                     "dxbc-register-spaces = 1 maps the others)",
-                     c, ranges[i].LowerBound, ranges[i].RegisterSpace);
-            status = MADEIRA_IR_UNSUPPORTED_RANGE;
-            goto done;
-        }
-        if (out_ranges && i < a->air_range_cap) {
-            out_ranges[i].type        = (uint32_t)ranges[i].Type;
-            out_ranges[i].range_id    = ranges[i].RangeID;
-            out_ranges[i].space       = ranges[i].RegisterSpace;
-            out_ranges[i].lower_bound = ranges[i].LowerBound;
-            out_ranges[i].size        = ranges[i].RangeSize;
-            out_ranges[i].ptr_offset  = ranges[i].StructurePtrOffset;
-            out_ranges[i].flags       = ranges[i].Flags;
-            out_ranges[i].cb_table    = ranges[i].IsConstantBufferTable;
-        }
-    }
-    if (out_ranges && n > a->air_range_cap) {
-        snprintf(a->ret_note, sizeof a->ret_note,
-                 "%u declaration ranges, caller supplied room for %u", n, a->air_range_cap);
-        status = MADEIRA_IR_TOO_MANY_RANGES;
-        goto done;
-    }
-
     mad_air_entry_name(bc, bclen, name, sizeof name);
     if (a->out_entry)
         snprintf((char *)(uintptr_t)a->out_entry, MADEIRA_IR_ENTRY_MAX, "%s", name);
@@ -1325,34 +1259,20 @@ static int mad_airconv_convert(struct madeira_ir_convert_args *a,
             a->ret_air_slot_mask = slot_mask;   /* ml1011 */
         }
 
-        /* ml1020: the cache key covers the bytecode, the Metal version, the format
-         * revision AND the resolved input-layout elements -- the generated vertex
-         * fetch is built from those, so a layout-blind key would serve a shader
-         * compiled for a different layout. */
+        /* ml1020: check the persistent cache BEFORE SM50Initialize/SM50GetRangeInfo
+         * (matching tess/gs paths) so warm cache hits avoid reparsing DXBC. */
         {
             uint64_t key = 1469598103934665603ull;
             uint32_t mv = SM50_SHADER_METAL_320, ver = MAD_SC_VERSION;
             mad_sc_hash_add(&key, bc, bclen);
             mad_sc_hash_add(&key, &mv, sizeof mv);
             mad_sc_hash_add(&key, &ver, sizeof ver);
-            /* ml1020: bind the key to THIS BUILD. A cache entry produced by an
-             * older compiler is not safe to reuse -- the airconv changes in this
-             * session alone would have invalidated it -- and a silently stale
-             * shader is far worse than recompiling. A build with another
-             * converter identity (MAD_SC_BUILD) orphans the old entries. */
             { const char *stamp = MAD_SC_BUILD;
               mad_sc_hash_add(&key, stamp, strlen(stamp)); }
             if (ia_nel) mad_sc_hash_add(&key, ia_el, (size_t)ia_nel * sizeof ia_el[0]);
-            /* ml1031: the emitted pixel shader now depends on WHICH vertex stage
-             * it was compiled against -- interpolants the vertex stage does not
-             * write are zero-filled rather than declared. A key blind to that
-             * would serve a shader built for a different vertex stage. */
             if (a->vs_bytecode && a->vs_bytecode_len && mad_vsps_fill_enabled())
                 mad_sc_hash_add(&key, (const void *)(uintptr_t)a->vs_bytecode,
                                 (size_t)a->vs_bytecode_len);
-            /* ml1023: these change the emitted pixel shader, so they are part of
-             * its identity -- a cache keyed without them would serve a shader
-             * compiled for different blending or output clamping. */
             if (a->ps_valid) {
                 uint32_t pv[4] = { a->ps_sample_mask, a->ps_flags, a->ps_unorm_output_mask, 1u };
                 mad_sc_hash_add(&key, pv, sizeof pv);
@@ -1369,6 +1289,73 @@ static int mad_airconv_convert(struct madeira_ir_convert_args *a,
                 status = (int)a->ret_status;
                 goto done;
             }
+        }
+
+        if (SM50Initialize(bc, bclen, &shader, &refl, &err) != 0) {
+            char msg[192] = {0};
+            if (err) { SM50GetErrorMessage(err, msg, sizeof msg); SM50FreeError(err); }
+            snprintf(a->ret_note, sizeof a->ret_note, "sm5 parse: %s", msg[0] ? msg : "(no message)");
+            status = MADEIRA_IR_BAD_DXIL;
+            goto done;
+        }
+
+        a->ret_cb_table_bind  = refl.ConstanttBufferTableBindIndex;   /* the header's spelling */
+        a->ret_arg_table_bind = refl.ArgumentBufferBindIndex;
+        a->ret_arg_qwords     = refl.ArgumentTableQwords;
+        a->ret_tg_size[0] = refl.ThreadgroupSize[0];
+        a->ret_tg_size[1] = refl.ThreadgroupSize[1];
+        a->ret_tg_size[2] = refl.ThreadgroupSize[2];
+
+        uint32_t n = SM50GetRangeInfo(shader, ranges, MADEIRA_IR_AIR_RANGE_MAX);
+        a->ret_air_nranges = n;
+        if (n > MADEIRA_IR_AIR_RANGE_MAX) {
+            snprintf(a->ret_note, sizeof a->ret_note,
+                     "%u declaration ranges, this build carries %u", n, MADEIRA_IR_AIR_RANGE_MAX);
+            status = MADEIRA_IR_TOO_MANY_RANGES;
+            goto done;
+        }
+
+        /* Refuse what the compiler would silently get wrong. Its resource-lookup
+         * callbacks take the dynamic index and discard it ("ignore index in
+         * SM 5.0"), so a multi-element or unbounded range collapses to its first
+         * descriptor -- wrong data, no diagnostic. A register space other than 0
+         * is refused too unless dxbc-register-spaces is on (mad_dxbc_spaces).
+         * Named refusal, never a silent collapse. */
+        for (uint32_t i = 0; i < n; i++) {
+            static const char *cls[4] = { "b", "s", "t", "u" };
+            uint32_t ty = (uint32_t)ranges[i].Type;
+            const char *c = ty < 4 ? cls[ty] : "?";
+            if (ranges[i].RangeSize != 1) {
+                snprintf(a->ret_note, sizeof a->ret_note,
+                         "%s%u space %u is a range of %u (only singletons are mapped)",
+                         c, ranges[i].LowerBound, ranges[i].RegisterSpace, ranges[i].RangeSize);
+                status = MADEIRA_IR_UNSUPPORTED_RANGE;
+                goto done;
+            }
+            if (ranges[i].RegisterSpace != 0 && !mad_dxbc_spaces()) {
+                snprintf(a->ret_note, sizeof a->ret_note,
+                         "%s%u is in register space %u (only space 0 is mapped; "
+                         "dxbc-register-spaces = 1 maps the others)",
+                         c, ranges[i].LowerBound, ranges[i].RegisterSpace);
+                status = MADEIRA_IR_UNSUPPORTED_RANGE;
+                goto done;
+            }
+            if (out_ranges && i < a->air_range_cap) {
+                out_ranges[i].type        = (uint32_t)ranges[i].Type;
+                out_ranges[i].range_id    = ranges[i].RangeID;
+                out_ranges[i].space       = ranges[i].RegisterSpace;
+                out_ranges[i].lower_bound = ranges[i].LowerBound;
+                out_ranges[i].size        = ranges[i].RangeSize;
+                out_ranges[i].ptr_offset  = ranges[i].StructurePtrOffset;
+                out_ranges[i].flags       = ranges[i].Flags;
+                out_ranges[i].cb_table    = ranges[i].IsConstantBufferTable;
+            }
+        }
+        if (out_ranges && n > a->air_range_cap) {
+            snprintf(a->ret_note, sizeof a->ret_note,
+                     "%u declaration ranges, caller supplied room for %u", n, a->air_range_cap);
+            status = MADEIRA_IR_TOO_MANY_RANGES;
+            goto done;
         }
 
         if (SM50Compile(shader, (struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *)chain,

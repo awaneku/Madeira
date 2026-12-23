@@ -50,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -236,24 +237,48 @@ static int mad_pack_scan(struct mad_pack *p, uint64_t size)
     uint64_t off = sizeof(struct mad_pack_fhdr);
     unsigned char *buf = NULL;
     size_t bufcap = 0;
+    const unsigned char *mapped = NULL;
+    size_t map_len = 0;
     int ok = 1;
+
+    if (size >= sizeof(struct mad_pack_fhdr) && size <= SIZE_MAX) {
+        void *m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, p->fd, 0);
+        if (m != MAP_FAILED) {
+            mapped = (const unsigned char *)m;
+            map_len = (size_t)size;
+            (void)madvise(m, map_len, MADV_SEQUENTIAL);
+        }
+    }
+
     while (size - off >= sizeof(struct mad_pack_rec)) {
         struct mad_pack_rec r;
-        if (!mad_pack_pread_all(p->fd, &r, sizeof r, off)) { ok = 0; break; }
+        if (mapped) {
+            memcpy(&r, mapped + off, sizeof r);
+        } else if (!mad_pack_pread_all(p->fd, &r, sizeof r, off)) {
+            ok = 0;
+            break;
+        }
         if (!mad_pack_rec_ok(&r, p->kind) || r.len > size - off - sizeof r) break;
         if (size - off <= MAD_PACK_TAIL_CHECK) {
-            if (r.len > bufcap) {
-                free(buf);
-                bufcap = 0;
-                if (!(buf = (unsigned char *)malloc(r.len))) { ok = 0; break; }
-                bufcap = r.len;
+            const unsigned char *payload = NULL;
+            if (mapped) {
+                payload = mapped + off + sizeof r;
+            } else {
+                if (r.len > bufcap) {
+                    free(buf);
+                    bufcap = 0;
+                    if (!(buf = (unsigned char *)malloc(r.len))) { ok = 0; break; }
+                    bufcap = r.len;
+                }
+                if (!mad_pack_pread_all(p->fd, buf, r.len, off + sizeof r)) { ok = 0; break; }
+                payload = buf;
             }
-            if (!mad_pack_pread_all(p->fd, buf, r.len, off + sizeof r)) { ok = 0; break; }
-            if (mad_pack_sum(buf, r.len, MAD_PACK_SEED_DATA) != r.sum) break;
+            if (mad_pack_sum(payload, r.len, MAD_PACK_SEED_DATA) != r.sum) break;
         }
         if (!mad_pack_index(p, r.key, off, r.len)) { ok = 0; break; }
         off += sizeof r + r.len;
     }
+    if (mapped) munmap((void *)mapped, map_len);
     free(buf);
     if (!ok) return 0;
     p->end = off;

@@ -832,6 +832,7 @@ final class HardwareInput: ObservableObject {
     private let mouseQueue = DispatchQueue(label: "madeira.hwinput.mouse", qos: .userInteractive)
     // Owned exclusively by mouseQueue, including timer and callback delivery.
     private var rawProfiles: [ObjectIdentifier: GCMouseInput] = [:]
+    private var rawButtonInputs: [ObjectIdentifier: [(MouseButton, GCControllerButtonInput)]] = [:]
     private var rawButtons = RawMouseButtons<ObjectIdentifier>()
     private var buttonPoller: DispatchSourceTimer?
     private var rawButtonTraceCount = 0
@@ -1284,6 +1285,7 @@ final class HardwareInput: ObservableObject {
                 guard let self else { return }
                 let inputs = Self.buttonInputs(m)
                 self.rawProfiles[device] = m
+                self.rawButtonInputs[device] = inputs
                 self.rawButtons.attach(device, held: Self.heldButtons(inputs))
                 for (b, input) in inputs {
                     input.valueChangedHandler = { [weak self] _, value, pressed in
@@ -1338,6 +1340,7 @@ final class HardwareInput: ObservableObject {
             mouseQueue.async { [weak self] in
                 guard let self else { return }
                 self.rawProfiles.removeValue(forKey: device)
+                self.rawButtonInputs.removeValue(forKey: device)
                 // Main already released posted buttons and cleared source
                 // authority. Do not re-establish it with a stale queued up.
                 _ = self.rawButtons.detach(device)
@@ -1391,7 +1394,8 @@ final class HardwareInput: ObservableObject {
             } else if self.buttonPoller == nil {
                 // Do not replay a press made while polling was suspended.
                 for (device, profile) in self.rawProfiles {
-                    self.deliverRawButtons(self.rawButtons.resume(device, held: Self.heldButtons(Self.buttonInputs(profile))),
+                    let inputs = self.rawButtonInputs[device] ?? Self.buttonInputs(profile)
+                    self.deliverRawButtons(self.rawButtons.resume(device, held: Self.heldButtons(inputs)),
                                            source: "resume")
                 }
                 let timer = DispatchSource.makeTimerSource(queue: self.mouseQueue)
@@ -1408,7 +1412,7 @@ final class HardwareInput: ObservableObject {
         let report = InputSettings.shared.diagnostics && now - lastButtonSampleLog >= 10
         if report { lastButtonSampleLog = now }
         for (device, profile) in rawProfiles {
-            let inputs = Self.buttonInputs(profile)
+            let inputs = rawButtonInputs[device] ?? Self.buttonInputs(profile)
             deliverRawButtons(rawButtons.sample(device, held: Self.heldButtons(inputs)), source: "sample")
             if report {
                 let values = inputs.map { "\($0.0.rawValue)=\($0.1.value)/\($0.1.isPressed)" }.joined(separator: " ")

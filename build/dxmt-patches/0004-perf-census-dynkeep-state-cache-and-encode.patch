@@ -1,0 +1,304 @@
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 974fee42..f345d6a7 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -160,11 +160,23 @@ public:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
++          auto &vbs = state_.InputAssembler.VertexBuffers;
++          if (vbs.any_bound()) {
++            for (size_t slot = 0; slot < 16; ++slot) {
++              if (vbs.test_bound(slot) && vbs.at(slot).RawPointer == pResource)
++                vbs.set_dirty(slot);
++            }
++          }
+         }
+         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+           for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
++            auto &cbs = stage.ConstantBuffers;
++            if (!cbs.any_bound())
++              continue;
++            for (size_t slot = 0; slot < 14; ++slot) {
++              if (cbs.test_bound(slot) && cbs.at(slot).RawPointer == pResource)
++                cbs.set_dirty(slot);
++            }
+           }
+         }
+         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index a5eccd92..6a10c56e 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -164,11 +164,23 @@ public:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
++          auto &vbs = state_.InputAssembler.VertexBuffers;
++          if (vbs.any_bound()) {
++            for (size_t slot = 0; slot < 16; ++slot) {
++              if (vbs.test_bound(slot) && vbs.at(slot).RawPointer == pResource)
++                vbs.set_dirty(slot);
++            }
++          }
+         }
+         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+           for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
++            auto &cbs = stage.ConstantBuffers;
++            if (!cbs.any_bound())
++              continue;
++            for (size_t slot = 0; slot < 14; ++slot) {
++              if (cbs.test_bound(slot) && cbs.at(slot).RawPointer == pResource)
++                cbs.set_dirty(slot);
++            }
+           }
+         }
+         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index b3838615..13e7b014 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2170,11 +2170,10 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+-      state_.InputAssembler.InputLayout = std::move(expected);
+-    } else {
+-      state_.InputAssembler.InputLayout = nullptr;
+-    }
++    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
++    if (expected.ptr() == state_.InputAssembler.InputLayout.ptr())
++      return;
++    state_.InputAssembler.InputLayout = std::move(expected);
+     InvalidateRenderPipeline();
+   }
+   void
+@@ -2215,14 +2214,17 @@ public:
+   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (auto expected = reinterpret_cast<D3D11ResourceCommon *>(pIndexBuffer)) {
+-      state_.InputAssembler.IndexBuffer = expected;
+-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+-        enc.bindIndexBuffer(forward_rc(buffer));
+-      });
+-    } else {
+-      state_.InputAssembler.IndexBuffer = nullptr;
+-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
++    auto *expected = reinterpret_cast<D3D11ResourceCommon *>(pIndexBuffer);
++    if (expected != state_.InputAssembler.IndexBuffer.ptr()) {
++      if (expected) {
++        state_.InputAssembler.IndexBuffer = expected;
++        EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
++          enc.bindIndexBuffer(forward_rc(buffer));
++        });
++      } else {
++        state_.InputAssembler.IndexBuffer = nullptr;
++        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
++      }
+     }
+     state_.InputAssembler.IndexBufferFormat = Format;
+     state_.InputAssembler.IndexBufferOffset = Offset;
+@@ -2968,13 +2970,18 @@ public:
+         should_invalidate_pipeline = true;
+       }
+     }
++    bool factor_changed = false;
+     if (BlendFactor) {
+-      memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
++      if (memcmp(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4])) != 0) {
++        memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
++        factor_changed = true;
++      }
+     } else {
+-      state_.OutputMerger.BlendFactor[0] = 1.0f;
+-      state_.OutputMerger.BlendFactor[1] = 1.0f;
+-      state_.OutputMerger.BlendFactor[2] = 1.0f;
+-      state_.OutputMerger.BlendFactor[3] = 1.0f;
++      static const float kDefaultFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++      if (memcmp(state_.OutputMerger.BlendFactor, kDefaultFactor, sizeof(float[4])) != 0) {
++        memcpy(state_.OutputMerger.BlendFactor, kDefaultFactor, sizeof(float[4]));
++        factor_changed = true;
++      }
+     }
+     if (state_.OutputMerger.SampleMask != SampleMask) {
+       state_.OutputMerger.SampleMask = SampleMask;
+@@ -2983,7 +2990,9 @@ public:
+     if (should_invalidate_pipeline) {
+       InvalidateRenderPipeline();
+     }
+-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
++    if (factor_changed) {
++      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
++    }
+   }
+   void
+   STDMETHODCALLTYPE
+@@ -3010,13 +3019,12 @@ public:
+   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
++    auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
++    if (expected.ptr() != state_.OutputMerger.DepthStencilState || state_.OutputMerger.StencilRef != StencilRef) {
+       state_.OutputMerger.DepthStencilState = expected.ptr();
+-    } else {
+-      state_.OutputMerger.DepthStencilState = nullptr;
++      state_.OutputMerger.StencilRef = StencilRef;
++      dirty_state.set(DirtyState::DepthStencilState);
+     }
+-    state_.OutputMerger.StencilRef = StencilRef;
+-    dirty_state.set(DirtyState::DepthStencilState);
+   }
+ 
+   void
+@@ -3754,18 +3762,23 @@ public:
+         bool replaced = false;
+         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced);
+         if (!replaced) {
++          bool changed = false;
+           if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
+             VertexBuffers.set_dirty(slot);
+             entry.Stride = pStrides[slot - StartSlot];
++            changed = true;
+           }
+           if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
+             VertexBuffers.set_dirty(slot);
+             entry.Offset = pOffsets[slot - StartSlot];
++            changed = true;
++          }
++          if (changed) {
++            EmitST([=, offset = entry.Offset,
++                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
++              enc.bindVertexBufferOffset(slot, offset, stride);
++            });
+           }
+-          EmitST([=, offset = entry.Offset,
+-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+-            enc.bindVertexBufferOffset(slot, offset, stride);
+-          });
+           continue;
+         }
+         if (pStrides) {
+@@ -4957,7 +4970,6 @@ public:
+       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
+             render_target_height, render_target_width, uav_only_sample_count,
+             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
+-        auto pool = WMT::MakeAutoreleasePool();
+         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
+         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+ 
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index aeb36738..4251daf5 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -910,6 +910,7 @@ public:
+       text[22] = 'S';
+     }
+     hud.printLine(text);
++#ifdef DXMT_DEBUG
+     hud.printLine(std::format(
+         "Commit: {:2} -{:4.1f} -{:4.1f}", std::min(frame.command_buffer_count, 99u),
+         std::min(average.commit_interval.count() / 1000000.0, 99.9),
+@@ -931,6 +932,7 @@ public:
+         std::min(frame.render_pass_optimized, 999u),
+         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
+     ));
++#endif
+ 
+     /* iOS-Madeira 2026-07-03: dump the same frame statistics to the log every
+      * 64 frames — the HUD is invisible without MTL_HUD_ENABLED, and these
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 210ca6ab..a10db747 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -185,9 +185,15 @@ CommandQueue::WaitForFinishThread() {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+       MarkDeviceError();
+     }
+-    if (auto logs = chunk.attached_cmdbuf.logs()) {
+-      for (auto &log : logs.elements()) {
+-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
++    static const bool cmdbuf_logs_enabled = [] {
++      const std::string v = env::getEnvVar("MTL_SHADER_VALIDATION");
++      return !v.empty() && v != "0";
++    }();
++    if (device_error || cmdbuf_logs_enabled) {
++      if (auto logs = chunk.attached_cmdbuf.logs()) {
++        for (auto &log : logs.elements()) {
++          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
++        }
+       }
+     }
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 65ee79a5..b86743c3 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -208,7 +208,10 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+       auto &cbuf = cbuf_[slot];
+       if (!cbuf.buffer.ptr()) {
+         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
++        DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, false);
++        if (CheckResourceResidency(dummy_cbuffer_residency_, currentEncoder()->id, requested)) {
++          makeResident<stage, kind>(dummy_cbuffer_, requested);
++        }
+         continue;
+       }
+       auto argbuf = cbuf.buffer;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index dae32180..65ce6a35 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -926,6 +926,7 @@ private:
+   WMT::Reference<WMT::DepthStencilState> depth_resolve_dss_;
+   WMTSamplerInfo dummy_sampler_info_;
+   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
++  DXMT_RESOURCE_RESIDENCY_STATE dummy_cbuffer_residency_{};
+   void *dummy_cbuffer_host_;
+   WMTBufferInfo dummy_cbuffer_info_;
+ 
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index a8e0e1d3..bbe6dce1 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -28,7 +28,7 @@ static uint32_t
+ dynKeepFor(uint64_t length) {
+   static const uint32_t keep_n = [] {
+     const std::string v = env::getEnvVar("DXMT_DYN_KEEP");
+-    long n = v.empty() ? 0 : std::strtol(v.c_str(), nullptr, 0);
++    long n = v.empty() ? 512 : std::strtol(v.c_str(), nullptr, 0);
+     if (n < 0) n = 0;
+     if (n > 65536) n = 65536;
+     if (n)
+diff --git a/src/dxmt/dxmt_mem_census.cpp b/src/dxmt/dxmt_mem_census.cpp
+index 25ecfea3..cd010d9c 100644
+--- a/src/dxmt/dxmt_mem_census.cpp
++++ b/src/dxmt/dxmt_mem_census.cpp
+@@ -2,6 +2,8 @@
+ #include "log/log.hpp"
+ #include "util_madeira_switch.hpp"
+ #include <chrono>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace dxmt {
+ 
+@@ -200,7 +202,10 @@ static bool
+ mem_census_throttled(const char *why) {
+   using clock = std::chrono::steady_clock;
+   static std::atomic<uint64_t> last_ns{0};
+-  static const bool enabled = madeiraSwitch("DXMT_CENSUS_THROTTLE");
++  static const bool enabled = [] {
++    const char *v = std::getenv("DXMT_CENSUS_THROTTLE");
++    return !v || std::strcmp(v, "0") != 0;
++  }();
+   constexpr uint64_t kPeriodNs = 10ull * 1000 * 1000 * 1000;
+ 
+   if (!enabled)

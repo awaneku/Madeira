@@ -762,7 +762,78 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
     want = need;
     if (avail < need) need = avail;
 
-    for (f = 0; f < nframes; f++)
+    if (s->sample_rate == dev_rate && need > 0)
+    {
+        /* Common 1:1 sample-rate path: split ring into 1-2 contiguous chunks
+         * (no per-frame 64-bit modulo) and hoist format/channel dispatch. */
+        UInt32 rem = (UInt32)need;
+        UINT32 pos = (UINT32)(play % cap);
+        UInt32 done = 0;
+
+        while (rem > 0)
+        {
+            UInt32 chunk = cap - pos;
+            if (chunk > rem) chunk = rem;
+            const BYTE *src = s->ring + (size_t)pos * fb;
+            float *dst = out + (size_t)done * dev_ch;
+
+            if (s->is_float && mch == 2 && sch == 2 && dev_ch >= 2)
+            {
+                const float g00 = s->mix_gain[0][0], g01 = s->mix_gain[0][1];
+                const float g10 = s->mix_gain[1][0], g11 = s->mix_gain[1][1];
+                const float *sf = (const float *)src;
+                for (f = 0; f < chunk; f++)
+                {
+                    float s0 = sf[(size_t)f * 2 + 0];
+                    float s1 = sf[(size_t)f * 2 + 1];
+                    dst[(size_t)f * dev_ch + 0] += s0 * g00 + s1 * g10;
+                    dst[(size_t)f * dev_ch + 1] += s0 * g01 + s1 * g11;
+                }
+            }
+            else if (s->is_float)
+            {
+                for (f = 0; f < chunk; f++)
+                {
+                    const float *sf = (const float *)(src + (size_t)f * fb);
+                    float l = 0.0f, r = 0.0f;
+                    UINT32 c;
+                    for (c = 0; c < mch; c++) { l += sf[c] * s->mix_gain[c][0]; r += sf[c] * s->mix_gain[c][1]; }
+                    dst[(size_t)f * dev_ch + 0] += l;
+                    if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
+                }
+            }
+            else if (s->sample_bits == 16)
+            {
+                const float inv16 = 1.0f / 32768.0f;
+                for (f = 0; f < chunk; f++)
+                {
+                    const int16_t *si = (const int16_t *)(src + (size_t)f * fb);
+                    float l = 0.0f, r = 0.0f;
+                    UINT32 c;
+                    for (c = 0; c < mch; c++) { float v = (float)si[c] * inv16; l += v * s->mix_gain[c][0]; r += v * s->mix_gain[c][1]; }
+                    dst[(size_t)f * dev_ch + 0] += l;
+                    if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
+                }
+            }
+            else
+            {
+                const float inv32 = 1.0f / 2147483648.0f;
+                for (f = 0; f < chunk; f++)
+                {
+                    const int32_t *si = (const int32_t *)(src + (size_t)f * fb);
+                    float l = 0.0f, r = 0.0f;
+                    UINT32 c;
+                    for (c = 0; c < mch; c++) { float v = (float)si[c] * inv32; l += v * s->mix_gain[c][0]; r += v * s->mix_gain[c][1]; }
+                    dst[(size_t)f * dev_ch + 0] += l;
+                    if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
+                }
+            }
+            done += chunk;
+            rem -= chunk;
+            pos = 0;
+        }
+    }
+    else for (f = 0; f < nframes; f++)
     {
         uint64_t sidx = (s->sample_rate == dev_rate)
                         ? (uint64_t)f
@@ -1866,15 +1937,19 @@ static NTSTATUS ios_release_render_buffer(void *args) {
                    s->render_scratch + (size_t)i * fb, (size_t)chunk * fb);
             i += chunk;
         }
-        /* ml1065: what is the game actually handing us? A run has had constant
-         * white noise since audio first worked; this says whether the noise is in
-         * the source data (mean level high and flat, peaks saturating) or made
-         * later (clean source, noisy output). One line per stream per ~10 s. */
+        /* ml1065: source-level noise probe; gated behind MADEIRA_AUDIO_DIAG=1 so
+         * active playback does not scan every sample + call time(NULL) per buffer. */
         {
+            static int audio_diag = -1;
+            if (audio_diag < 0) {
+                const char *v = getenv("MADEIRA_AUDIO_DIAG");
+                audio_diag = v && v[0] == '1';
+            }
             static struct { uint64_t frames, clip; double sum_abs; float peak; time_t last; } st[IOS_MAX_STREAMS];
             int slot = -1, si;
-            for (si = 0; si < IOS_MAX_STREAMS; si++) if (atomic_load_explicit(&g_mix[si], memory_order_relaxed) == s) { slot = si; break; }
-            if (slot >= 0 && slot < IOS_MAX_STREAMS && s->channels) {
+            if (audio_diag)
+                for (si = 0; si < IOS_MAX_STREAMS; si++) if (atomic_load_explicit(&g_mix[si], memory_order_relaxed) == s) { slot = si; break; }
+            if (audio_diag && slot >= 0 && slot < IOS_MAX_STREAMS && s->channels) {
                 UINT32 f2, c2, step = n > 4096 ? n / 4096 : 1;
                 for (f2 = 0; f2 < n; f2 += step) {
                     const BYTE *fr = s->render_scratch + (size_t)f2 * fb;

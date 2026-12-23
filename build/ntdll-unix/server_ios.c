@@ -753,6 +753,7 @@ static BOOL read_reply_data( void *buffer, size_t size )
 extern void *ios_jit_rx_base_global, *ios_jit_rw_base_global;
 extern size_t ios_jit_pool_size_global;
 extern uintptr_t ios_jit_anon_alias_lookup( uintptr_t addr );
+extern int ios_jit_anon_alias_may_intersect( uintptr_t start, size_t size );
 extern void ios_jit_anon_alias_note_write( unsigned long long addr );
 
 #define IOS_REPLY_PAGE 0x1000   /* guest page: pool ranges and anonymous-RWX aliases are multiples of it */
@@ -848,14 +849,22 @@ static BOOL ios_read_reply_guest( void *buffer, size_t size, int req, BOOL *faul
     uintptr_t dst = (uintptr_t)buffer, page, end = dst + size;
     ssize_t ret;
 
-    for (page = dst & ~(uintptr_t)(IOS_REPLY_PAGE - 1); page < end; page += IOS_REPLY_PAGE)
     {
-        if (!ios_reply_rw_alias( page )) continue;
-        if (__sync_fetch_and_add( &alias_logs, 1 ) < 8)
-            dprintf( 2, "[reply-alias] tid=%04x req=%d dst=%p size=%#lx: reply data stored through the RW alias "
-                     "of anonymous RWX memory\n", (unsigned int)GetCurrentThreadId(), req, buffer,
-                     (unsigned long)size );
-        return ios_read_reply_paged( dst, size, fault );
+        uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
+        size_t pool_sz = ios_jit_pool_size_global;
+        int may_pool = rx && pool_sz && dst < rx + pool_sz && rx < end;
+        if (may_pool || ios_jit_anon_alias_may_intersect( dst, size ))
+        {
+            for (page = dst & ~(uintptr_t)(IOS_REPLY_PAGE - 1); page < end; page += IOS_REPLY_PAGE)
+            {
+                if (!ios_reply_rw_alias( page )) continue;
+                if (__sync_fetch_and_add( &alias_logs, 1 ) < 8)
+                    dprintf( 2, "[reply-alias] tid=%04x req=%d dst=%p size=%#lx: reply data stored through the RW alias "
+                             "of anonymous RWX memory\n", (unsigned int)GetCurrentThreadId(), req, buffer,
+                             (unsigned long)size );
+                return ios_read_reply_paged( dst, size, fault );
+            }
+        }
     }
     while (size)
     {

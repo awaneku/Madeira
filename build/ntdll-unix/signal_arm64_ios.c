@@ -3856,14 +3856,14 @@ static void *ios_mach_exception_thread( void *arg )
             int entry_prot = -1;
             unsigned long long entry_rbase = 0, entry_rsize = 0;
             const unsigned long long fault_kr = (unsigned long long)req->code[0];
+            if (madeira_diag_enabled && fault_addr)
             {
                 mach_vm_address_t ea = (mach_vm_address_t)fault_addr;
                 mach_vm_size_t es = 0;
                 vm_region_basic_info_data_64_t ebi;
                 mach_msg_type_number_t ec2 = VM_REGION_BASIC_INFO_COUNT_64;
                 mach_port_t eo = MACH_PORT_NULL;
-                if (fault_addr &&
-                    mach_vm_region( mach_task_self(), &ea, &es, VM_REGION_BASIC_INFO_64,
+                if (mach_vm_region( mach_task_self(), &ea, &es, VM_REGION_BASIC_INFO_64,
                                     (vm_region_info_t)&ebi, &ec2, &eo ) == KERN_SUCCESS)
                 { entry_prot = ebi.protection; entry_rbase = (unsigned long long)ea;
                   entry_rsize = (unsigned long long)es; }
@@ -6305,6 +6305,7 @@ wx_done: ;
                          * target page, and how many distinct pages that pc hits
                          * (one page = a hot data structure, many = a memcpy-like
                          * sweep). */
+                        if (madeira_diag_enabled)
                         {
                             enum { FC_SLOTS = 24 };
                             enum { FC_PAGESET = 64, FC_SAMPLES = 12 };

@@ -994,7 +994,15 @@ static BOOL winios_drain_input(void) {
             continue; /* Clipboard contents must not enter the input log. */
         }
         if (e.type != WINIOS_EV_KEY) {
-            fprintf(stderr, "[winios] drain type=%u x=%d y=%d flags=0x%x\n", e.type, e.x, e.y, e.flags); fflush(stderr);
+            static int inputLog = -1;
+            if (inputLog < 0) {
+                const char *v = getenv("MADEIRA_INPUT_LOG");
+                inputLog = v && v[0] == '1';
+            }
+            if (inputLog) {
+                fprintf(stderr, "[winios] drain type=%u x=%d y=%d flags=0x%x\n", e.type, e.x, e.y, e.flags);
+                fflush(stderr);
+            }
         }
         if (e.type == WINIOS_EV_KEY)
             winios_drv_post_key((unsigned short)e.x, e.flags);
@@ -2195,22 +2203,26 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
     /* freeWhenDone:YES => NSData calls free() on `snap`, which is what malloc
      * wants. Ownership now belongs to `data` and, through it, to every CGImage
      * CoreGraphics builds from it. */
-    NSData *data = [NSData dataWithBytesNoCopy:snap length:snap_len freeWhenDone:YES];
+    NSData *data = [[NSData alloc] initWithBytesNoCopy:snap length:snap_len freeWhenDone:YES];
     static int dumpSurf = -1;
     if (dumpSurf < 0) dumpSurf = getenv("MADEIRA_DUMP_SURFACES") != NULL;
-    /* ml537: complete an armed src/surface pair with the FIRST present after the
-     * blit, so the two PNGs are as close to the same frame as these call sites
-     * allow. Named identically apart from SRC/SURF. */
-    if (dumpSurf && wph_pair) {
-        int id = wph_pair;
-        wph_pair = 0;
-        winios_dump_surface_named(data, sw, sh, stride,
-            [NSString stringWithFormat:@"pair-%03d-SURF-hwnd%p-%dx%d.png", id, hwnd, sw, sh]);
-        dprintf(STDERR_FILENO,
-                "[srcdump] pair=%03d SURF hwnd=%p %dx%d stride=%d — pair COMPLETE rev=ml537\n",
-                id, hwnd, sw, sh, stride);
+    if (dumpSurf) {
+        @autoreleasepool {
+            /* ml537: complete an armed src/surface pair with the FIRST present after the
+             * blit, so the two PNGs are as close to the same frame as these call sites
+             * allow. Named identically apart from SRC/SURF. */
+            if (wph_pair) {
+                int id = wph_pair;
+                wph_pair = 0;
+                winios_dump_surface_named(data, sw, sh, stride,
+                    [NSString stringWithFormat:@"pair-%03d-SURF-hwnd%p-%dx%d.png", id, hwnd, sw, sh]);
+                dprintf(STDERR_FILENO,
+                        "[srcdump] pair=%03d SURF hwnd=%p %dx%d stride=%d — pair COMPLETE rev=ml537\n",
+                        id, hwnd, sw, sh, stride);
+            }
+            winios_dump_surface_png(hwnd, data, sw, sh, stride);
+        }
     }
-    if (dumpSurf) winios_dump_surface_png(hwnd, data, sw, sh, stride);
 
     /* ml493: PER-HWND accounting. The counter used to be global, so a
      * window created late (the login popup, hwnd 0x1010a) had every one of
@@ -2359,8 +2371,13 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
         fflush(stderr);
     }
 
-    if (mycnt <= 16 || (mycnt % 200) == 0 ||
-        (sw >= 400 && sh >= 400 && mycnt <= 2000)) {
+    static int surfLog = -1;
+    if (surfLog < 0) {
+        const char *v = getenv("MADEIRA_SURF_LOG");
+        surfLog = v && v[0] == '1';
+    }
+    if (surfLog && (mycnt <= 16 || (mycnt % 200) == 0 ||
+        (sw >= 400 && sh >= 400 && mycnt <= 2000))) {
         /* Observe the actual owned snapshot shown below. A sparse sample of
          * the first four dirty rectangles separates blank source pixels from
          * content lost in composition, including small layered error dialogs.

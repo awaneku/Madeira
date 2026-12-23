@@ -26,6 +26,49 @@ if [ "${1:-}" = --revert ]; then
     done
     exit 0
 fi
+touched=()
+while IFS= read -r f; do
+    [ -n "$f" ] && touched+=("$f")
+done < <(git apply --numstat "${patches[@]}" | awk -F'\t' 'NF >= 3 { print $3 }' | sort -u)
+if [ ${#touched[@]} -gt 0 ]; then
+    if [ -z "$(git -C "$S" status --porcelain -- "${touched[@]}")" ]; then
+        for p in "${patches[@]}"; do
+            git -C "$S" apply "$p"
+            echo "dxmt-patches: applied $(basename "$p")"
+        done
+        exit 0
+    fi
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    git -C "$tmp" init -q
+    for f in "${touched[@]}"; do
+        if git -C "$S" cat-file -e "HEAD:$f" 2>/dev/null; then
+            mkdir -p "$tmp/$(dirname "$f")"
+            git -C "$S" show "HEAD:$f" > "$tmp/$f"
+        fi
+    done
+    stack_ok=1
+    for p in "${patches[@]}"; do
+        if ! git -C "$tmp" apply "$p" 2>/dev/null; then
+            stack_ok=0
+            break
+        fi
+    done
+    if [ "$stack_ok" = 1 ]; then
+        for f in "${touched[@]}"; do
+            if [ -e "$tmp/$f" ] && [ -e "$S/$f" ]; then
+                cmp -s "$tmp/$f" "$S/$f" || { stack_ok=0; break; }
+            elif [ -e "$tmp/$f" ] || [ -e "$S/$f" ]; then
+                stack_ok=0
+                break
+            fi
+        done
+    fi
+    if [ "$stack_ok" = 1 ]; then
+        echo "dxmt-patches: all ${#patches[@]} patches already applied"
+        exit 0
+    fi
+fi
 for p in "${patches[@]}"; do
     if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
         echo "dxmt-patches: $(basename "$p") already applied"

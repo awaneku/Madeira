@@ -448,7 +448,7 @@ final class GamepadInput: @unchecked Sendable {
                     controllers[j] = nil; profiles[j] = nil; joinedAt[j] = 0
                     winios_gamepad_set_vibration(Int32(j), 0, 0)
                     winios_gamepad_set_vibration(0, 0, 0)
-                    winios_gamepad_set_state(Int32(j), nil)
+                    publishXInput(j, state: nil)
                     clearBattery(j)
                     batteryNextRead[0] = 0
                     LogStore.shared.log("[xinput] ml2172 slot=\(j) moved to slot 0: player 1 reconnected as a new controller")
@@ -494,6 +494,32 @@ final class GamepadInput: @unchecked Sendable {
     /// ml2180: per-slot diagnostic budget (first 16 rest/input transitions) and last state.
     private static var diagLeft = [16, 16, 16, 16]
     private static var diagLive = [false, false, false, false]
+    private var lastPublishedValid = [false, false, false, false]
+    private var lastPublishedConnected = [false, false, false, false]
+    private var lastPublishedState = [winios_gamepad(), winios_gamepad(), winios_gamepad(), winios_gamepad()]
+
+    private func publishXInput(_ i: Int, state: winios_gamepad?) {
+        if let s = state {
+            if lastPublishedValid[i], lastPublishedConnected[i] {
+                let p = lastPublishedState[i]
+                if p.connected == s.connected && p.buttons == s.buttons &&
+                    p.left_trigger == s.left_trigger && p.right_trigger == s.right_trigger &&
+                    p.lx == s.lx && p.ly == s.ly && p.rx == s.rx && p.ry == s.ry {
+                    return
+                }
+            }
+            lastPublishedValid[i] = true
+            lastPublishedConnected[i] = true
+            lastPublishedState[i] = s
+            var copy = s
+            winios_gamepad_set_state(Int32(i), &copy)
+        } else {
+            if lastPublishedValid[i], !lastPublishedConnected[i] { return }
+            lastPublishedValid[i] = true
+            lastPublishedConnected[i] = false
+            winios_gamepad_set_state(Int32(i), nil)
+        }
+    }
     // XInput leaves dead zones to the game. Preserve the complete signed range.
     static func axis(_ value: Float) -> Int16 {
         guard value.isFinite else { return 0 }
@@ -521,7 +547,7 @@ final class GamepadInput: @unchecked Sendable {
                 if i == 0, active, let assist, gyroMouse(physical: false, touch: false) {
                     gyroToMouse(assist, held: assist.when == .always)
                 }
-                winios_gamepad_set_state(Int32(i), nil)
+                publishXInput(i, state: nil)
                 clearBattery(i)
                 if hid { winios_hidpad_set_state(nil) }
                 continue
@@ -538,16 +564,21 @@ final class GamepadInput: @unchecked Sendable {
             // app is inactive. A delayed callback cannot republish a held key.
             if active, let pad {
                 hidLive = hid ? pad : nil
-                let buttons: [(GCControllerButtonInput?, UInt16)] = [
-                    (pad.dpad.up, 0x0001), (pad.dpad.down, 0x0002),
-                    (pad.dpad.left, 0x0004), (pad.dpad.right, 0x0008),
-                    (pad.buttonMenu, 0x0010), (pad.buttonOptions, 0x0020),
-                    (pad.leftThumbstickButton, 0x0040), (pad.rightThumbstickButton, 0x0080),
-                    (pad.leftShoulder, 0x0100), (pad.rightShoulder, 0x0200),
-                    (pad.buttonHome, 0x0400), (pad.buttonA, 0x1000),
-                    (pad.buttonB, 0x2000), (pad.buttonX, 0x4000), (pad.buttonY, 0x8000)
-                ]
-                for (button, mask) in buttons where button?.isPressed == true { state.buttons |= mask }
+                if pad.dpad.up.isPressed { state.buttons |= 0x0001 }
+                if pad.dpad.down.isPressed { state.buttons |= 0x0002 }
+                if pad.dpad.left.isPressed { state.buttons |= 0x0004 }
+                if pad.dpad.right.isPressed { state.buttons |= 0x0008 }
+                if pad.buttonMenu.isPressed { state.buttons |= 0x0010 }
+                if pad.buttonOptions?.isPressed == true { state.buttons |= 0x0020 }
+                if pad.leftThumbstickButton?.isPressed == true { state.buttons |= 0x0040 }
+                if pad.rightThumbstickButton?.isPressed == true { state.buttons |= 0x0080 }
+                if pad.leftShoulder.isPressed { state.buttons |= 0x0100 }
+                if pad.rightShoulder.isPressed { state.buttons |= 0x0200 }
+                if pad.buttonHome?.isPressed == true { state.buttons |= 0x0400 }
+                if pad.buttonA.isPressed { state.buttons |= 0x1000 }
+                if pad.buttonB.isPressed { state.buttons |= 0x2000 }
+                if pad.buttonX.isPressed { state.buttons |= 0x4000 }
+                if pad.buttonY.isPressed { state.buttons |= 0x8000 }
                 state.left_trigger = Self.trigger(pad.leftTrigger.value)
                 state.right_trigger = Self.trigger(pad.rightTrigger.value)
                 state.lx = Self.axis(pad.leftThumbstick.xAxis.value)
@@ -589,7 +620,7 @@ final class GamepadInput: @unchecked Sendable {
                                                      bindings: kbm, focused: HardwareInput.shared.baseFocused)
                         hidLive = nil
                         guard touchConnected else {
-                            winios_gamepad_set_state(Int32(i), nil)
+                            publishXInput(i, state: nil)
                             if hid { winios_hidpad_set_state(nil) }
                             continue
                         }
@@ -615,7 +646,7 @@ final class GamepadInput: @unchecked Sendable {
                 // One controller, one API: player 1 is not also an XInput pad,
                 // as a DualSense on Windows is not (MADEIRA_HIDPAD_XINPUT=1 keeps both).
                 if !hidKeepsXInput {
-                    winios_gamepad_set_state(Int32(i), nil)
+                    publishXInput(i, state: nil)
                     continue
                 }
             }
@@ -635,7 +666,7 @@ final class GamepadInput: @unchecked Sendable {
                 }
             }
             publishBattery(i, pad: pad)
-            winios_gamepad_set_state(Int32(i), &state)
+            publishXInput(i, state: state)
         }
     }
 

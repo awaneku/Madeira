@@ -159,6 +159,8 @@ static NTSTATUS check_write_access( void *addr, size_t size, BOOL *ww ) { (void)
 static void update_write_watches( void *addr, size_t size, size_t accessed ) { (void)addr; (void)size; (void)accessed; }
 '''
 code += upto(virtual, '#define IOS_JIT_MAX_ANON_ALIASES', 'static volatile int ios_jit_anon_alias_tombstones = 0;')
+code += 'static uintptr_t ios_anon_va_min = ~(uintptr_t)0;\nstatic uintptr_t ios_anon_va_max = 0;\n'
+code += function(virtual, 'int ios_jit_anon_alias_may_intersect(uintptr_t start, size_t size)\n{')
 code += function(virtual, 'uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)\n{')
 code += function(virtual, 'int ios_jit_anon_alias_find_cover(void *user_va, size_t size, void **rw_out, void **rx_out)\n{')
 code += function(virtual, 'static void ios_jit_anon_alias_retire_range(')
@@ -194,6 +196,8 @@ static void alias( int slot, char *rx, size_t size, char *rw )
     ios_jit_anon_aliases[slot].jit_rw_alias = (uintptr_t)rw;
     ios_jit_anon_aliases[slot].jit_rx_alias = (uintptr_t)rx;
     ios_jit_anon_aliases[slot].user_va = (uintptr_t)rx;
+    if ((uintptr_t)rx < ios_anon_va_min) ios_anon_va_min = (uintptr_t)rx;
+    if ((uintptr_t)rx + size > ios_anon_va_max) ios_anon_va_max = (uintptr_t)rx + size;
     if (slot >= ios_jit_anon_alias_count) ios_jit_anon_alias_count = slot + 1;
     ios_jit_anon_alias_live++;
 }

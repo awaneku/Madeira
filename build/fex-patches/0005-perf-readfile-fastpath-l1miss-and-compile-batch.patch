@@ -1,0 +1,144 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index cd59b4675..218dd937d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -2300,8 +2300,29 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++#ifdef FEX_IOS_HOST
++    uint64_t SeenHostPages[8];
++    size_t NumSeenHostPages = 0;
++#endif
+     for (auto CodePage : BlockInfo->CodePages) {
+       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++#ifdef FEX_IOS_HOST
++        // iOS traps SMC per 16 KB host page; skip redundant calls for sibling 4 KB pages in the same block.
++        const uint64_t HostPage = CodePage & ~uint64_t(0x3fff);
++        bool AlreadyMarked = false;
++        for (size_t i = 0; i < NumSeenHostPages; ++i) {
++          if (SeenHostPages[i] == HostPage) {
++            AlreadyMarked = true;
++            break;
++          }
++        }
++        if (AlreadyMarked) {
++          continue;
++        }
++        if (NumSeenHostPages < 8) {
++          SeenHostPages[NumSeenHostPages++] = HostPage;
++        }
++#endif
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 3a437854e..d53213509 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -256,19 +256,6 @@ public:
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+     ++L2L3CacheHits;
+-#ifdef FEX_IOS_HOST
+-    {   /* ml1124: process-wide L1-miss rate (every 2^20 misses, with the time) */
+-      static std::atomic<uint64_t> IosL1Misses {0};
+-      static std::atomic<int64_t> IosL1LastNs {0};
+-      const uint64_t M = IosL1Misses.fetch_add(1, std::memory_order_relaxed) + 1;
+-      if ((M & 0xfffff) == 0) {
+-        const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+-        const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
+-        if (Last) LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20", M, 1048576.0 * 1e9 / double(Now - Last));
+-      }
+-    }
+-#endif
+-
+ #ifdef FEX_IOS_HOST
+     /* ml1059: this runs on EVERY L1 miss, and system_clock::now() is a call through a
+      * GetProcAddress'd kernelbase pointer. On iOS such a pointer names the image's
+@@ -279,6 +266,16 @@ public:
+      * needs a coarse rate, so look at the clock once per 256 hits; the hit COUNT
+      * stays exact. */
+     if (L2L3CacheHits & 0xff) return;
++    {   /* ml1124: process-wide L1-miss rate (sampled per 256 misses to avoid cache-line bouncing) */
++      static std::atomic<uint64_t> IosL1Misses {0};
++      static std::atomic<int64_t> IosL1LastNs {0};
++      const uint64_t M = IosL1Misses.fetch_add(256, std::memory_order_relaxed) + 256;
++      if ((M & 0xfffff) == 0) {
++        const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
++        if (Last) LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20", M, 1048576.0 * 1e9 / double(Now - Last));
++      }
++    }
+ #endif
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c5b73d57b..8765c0dd8 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1892,6 +1892,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+   if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !ThreadState) {
+     return;
+   }
++  if (!InvalidationTracker->IntersectsRWX(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++    return;
++  }
+ 
+   ThreadCreationMutex.lock();
+   CTX->GetCodeInvalidationMutex().lock();
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index d878cf07f..6f8e089cb 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -736,6 +736,24 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+ 
++bool InvalidationTracker::IntersectsRWX(uint64_t Address, uint64_t Size) {
++  if (!Size) {
++    return false;
++  }
++  const uint64_t AlignedStart = Address & MADEIRA_TRAP_PAGE_MASK;
++  const uint64_t EndRaw = (Address > std::numeric_limits<uint64_t>::max() - Size)
++                              ? std::numeric_limits<uint64_t>::max()
++                              : Address + Size;
++  const uint64_t AlignedEnd = (EndRaw > std::numeric_limits<uint64_t>::max() - (MADEIRA_TRAP_PAGE_SIZE - 1))
++                                  ? std::numeric_limits<uint64_t>::max()
++                                  : ((EndRaw + MADEIRA_TRAP_PAGE_SIZE - 1) & MADEIRA_TRAP_PAGE_MASK);
++  std::shared_lock Lock(IntervalsLock);
++  if (SMCDetectionDisabled || RWXIntervals.Empty()) {
++    return false;
++  }
++  return RWXIntervals.Intersect({AlignedStart, AlignedEnd});
++}
++
+ void InvalidationTracker::EnableHotSMCPages(uint32_t Threshold) {
+   std::scoped_lock Lock(HotPagesLock);
+   HotPageThreshold = Threshold;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 7eefac405..3d7fdc0eb 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -66,6 +66,7 @@ public:
+   // Unprotects any RWX intervals in the input interval and invalidates code
+   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.
+   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
++  bool IntersectsRWX(uint64_t Address, uint64_t Size);
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0ced34619..fd451ce53 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -2080,6 +2080,9 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+   }
+   auto& InLockedRWXRead = GetFrontendThreadData(NotifyThread)->InLockedRWXRead;
+   if (!After) {
++    if (!InvalidationTracker->IntersectsRWX(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++      return;
++    }
+     ThreadCreationMutex.lock();
+     CTX->GetCodeInvalidationMutex().lock();
+     if (InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {

@@ -178,7 +178,34 @@ All submodule optimizations remain strictly in `build/*-patches/` (LF-only, no d
 
 ---
 
-## 7. Guidelines for AI Agents Working on This Branch
+## 7. CI Failure Fix (`51223180474`) & Deep Performance Pass
+
+### 7.1 Failed Build Root Cause & Fix
+- **Failed run:** `51223180474` (`runtime (windows)`, `headSha: fd85100f`).
+- **Exact error:** `fex-patches: 0003-windows-ios-smc-cross-page-and-simd-fastpath.patch does not apply on FEX 1dc6ed493`.
+- **Root cause:** `build/fex-arm64ec/build.sh` applied `0001..0004` cleanly and built `xtajit64.dll`. Then `build/fex-wow64/build.sh` called `build/fex-patches/apply.sh` a second time on the already-patched `FEX` working tree. Because `0004` modifies lines inside `UntrapHostPage` added by `0003`, `git apply --reverse --check 0003` failed before `0004` was unwound.
+- **Fix:** Updated all four patch appliers (`build/fex-patches/apply.sh`, `build/dxmt-patches/apply.sh`, `build/wine-pe/patches/apply.sh`, `build/dock-patches/apply.sh`) to verify full stacked patches in a temporary repo against `HEAD` + working tree when touched files are already modified, reporting `all N patches already applied` without altering mtimes. Verified double-apply + reverse revert across `FEX`, `dxmt`, and `wine`.
+
+### 7.2 Deep Performance Pass (Submodules via Patches + Runtime + App)
+All four submodules (`FEX`, `dxmt`, `wine`, `madeira-dock`) point to upstream `willfaust/*` repos, so submodule optimizations stay in LF-only `build/*-patches/` with clean submodule working trees.
+
+| Area | File(s) | Optimization |
+|---|---|---|
+| **DXMT (`0004`)** | `build/dxmt-patches/0004-perf-census-dynkeep-state-cache-and-encode.patch` | 10s wall-clock `mem_census_report` throttle on 64-bit (`DXMT_CENSUS_THROTTLE=0` disables); default `DXMT_DYN_KEEP=512` (bounded by 4 MB/buffer); slot-targeted D3D11 `Map(WRITE_DISCARD)` dirtying for VBs/CBs across immediate & deferred contexts; redundant state-setter short-circuits (`IASetInputLayout`, `IASetIndexBuffer`, `SetVertexBuffers`, `OMSetBlendState`, `OMSetDepthStencilState`); `dummy_cbuffer_` residency dedup per encoder; drop redundant `MakeAutoreleasePool` in `SwitchToRenderEncoder`; guard release HUD `std::format` under `DXMT_DEBUG`; gate `cmdbuf.logs()` on `device_error` or `MTL_SHADER_VALIDATION`. |
+| **FEX (`0005`)** | `build/fex-patches/0005-perf-readfile-fastpath-l1miss-and-compile-batch.patch` | Shared-lock `IntersectsRWX()` fast-reject before `ThreadCreationMutex`/`CodeInvalidationMutex` on `NtReadFile` (ARM64EC & WOW64); sample `IosL1Misses` every 256 L1 misses instead of every miss; deduplicate `MarkGuestExecutableRange` per 16 KB host page in `CompileBlock`. |
+| **Apple Silicon CPU tuning** | `build/fex-arm64ec/build.sh`, `build/fex-wow64/build.sh`, `build/ntdll-unix/build.sh`, `build/wineserver/build.sh` | `-DTUNE_CPU=apple-a12` for both ARM64EC and WOW64 FEX (upgrades WOW64 from ARMv8.0-A to ARMv8.3-A + LSE atomics + Apple scheduling) and `-mcpu=apple-a12` for `ntdll-unix` & `wineserver`. |
+| **Wine iOS runtime & audio** | `build/ntdll-unix/signal_arm64_ios.c`, `virtual_ios.c`, `server_ios.c`, `audio_null_ios.c`, `build/wineserver/request_ios.c` | Gate entry `mach_vm_region()` & `ml678`/`ml690` fault classifier behind `madeira_diag_enabled`; gate `ios_jit_anon_alias_note_write()` behind `madeira_diag_enabled`; add atomic VA bounding-box fast-reject (`ios_anon_va_min`/`max`, `ios_jit_anon_alias_may_intersect`) skipping per-page `ios_read_reply_guest` scans; gate `ios_req_census()` behind `MADEIRA_REQ_CENSUS=1`; gate `ml1065`/`ml1067` audio scan behind `MADEIRA_AUDIO_DIAG=1`; add contiguous 1–2 chunk `ios_mix_stream()` fast path with float32 stereo specialization (no per-frame 64-bit `%`). |
+| **`madeira-d3d12`** | `madeira-d3d12/src/unix/madeira_ir_unix.mm`, `madeira_sc_pack.c` | Check persistent DXBC shader cache (`mad_sc_load`) **before** `SM50Initialize`/`SM50GetRangeInfo` so warm hits skip DXBC parsing; `mmap` + `MADV_SEQUENTIAL` scan in `mad_pack_scan` (with `pread` fallback) replacing 11k–29k startup `pread` syscalls. |
+| **App (`Winios` & input)** | `app/Madeira/Winios/Winios.m`, `GamepadInput.swift`, `HardwareInput.swift` | Gate per-event mouse `fprintf/fflush` (`MADEIRA_INPUT_LOG=1`) and per-present FNV signature logging (`MADEIRA_SURF_LOG=1`); use `[[NSData alloc] initWithBytesNoCopy:...]` + `@autoreleasepool` for `dumpSurf` on Wine pthreads; eliminate per-4ms 15-element tuple array in `GamepadInput.sample()` and skip unchanged `winios_gamepad_set_state` calls; cache `rawButtonInputs` per mouse in `HardwareInput`. |
+| **Tests** | `tests/host/check-perf-optimizations.py`, `tests/host/check-rwx-kernel-writes.py` | Expanded `check-perf-optimizations.py` to test stacked double-apply/revert, DXMT `0004`, FEX `0005`, `-mcpu=apple-a12`, runtime/audio, `madeira-d3d12`, and app changes; updated `check-rwx-kernel-writes.py` harness with `ios_anon_va_min`/`max` + `ios_jit_anon_alias_may_intersect`. |
+
+### 7.3 Verification Results (Linux Host)
+- **PASS:** `check-perf-optimizations.py`, `check-fex-freeze-patches.py`, `check-ios-shared-textures.py`, `check-overlay-frame-times.py`, `check-donor-pool.py`, `check-ci-component-keys.py`, `check-build-inputs.py`, `check-runtime-components.py` (14/14), `check-srv-direct.py`, `check-rwx-kernel-writes.py` (ASan/UBSan), `check-fault-stuck-per-thread.py`, `check-dxbc-register-spaces.py`, `check-shader-pack.py`, `check-background-run.py`.
+- **Skipped/unavailable on Linux:** `check-clipboard-paste.py`, `check-control-presets.py`, `check-hardware-input.py`, `check-pointer-capture.py`, `check-pointer-geometry.py`, `check-jit-pool-meter.py` (require `swiftc`, verified by macOS CI).
+
+---
+
+## 8. Guidelines for AI Agents Working on This Branch
 
 - **Never commit directly inside submodules** (`FEX/`, `wine/`, `dxmt/`). Add or update `.patch` files under `build/*-patches/` with LF (`\n`) line endings and ensure `git -C <submodule> status --short` is empty after tests.
 - **Do not regress Media Foundation playback** by stubbing `mfplat.dll`, skipping cutscenes, or patching game assemblies.

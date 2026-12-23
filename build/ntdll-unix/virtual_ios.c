@@ -2935,10 +2935,15 @@ static volatile int ios_jit_anon_alias_tombstones = 0;
 static volatile unsigned int ios_alias_write_gen[IOS_JIT_MAX_ANON_ALIASES];
 static volatile unsigned int ios_alias_written[IOS_JIT_MAX_ANON_ALIASES];
 static volatile unsigned long long ios_alias_highest[IOS_JIT_MAX_ANON_ALIASES];
+static uintptr_t ios_anon_va_min = ~(uintptr_t)0;
+static uintptr_t ios_anon_va_max = 0;
+extern volatile int madeira_diag_enabled;
 
 void ios_jit_anon_alias_note_write( unsigned long long addr )
 {
-    int n = ios_jit_anon_alias_count, i;
+    int n, i;
+    if (!__atomic_load_n( &madeira_diag_enabled, __ATOMIC_RELAXED )) return;
+    n = ios_jit_anon_alias_count;
     for (i = 0; i < n; i++)
     {
         uintptr_t b = ios_jit_anon_aliases[i].user_va;
@@ -5123,6 +5128,13 @@ int ios_jit_anon_alias_add(void *user_va, size_t size, void *jit_rw_alias)
     ios_jit_anon_aliases[idx].user_va_end = (uintptr_t)user_va + size;
     ios_jit_anon_aliases[idx].jit_rw_alias = (uintptr_t)jit_rw_alias;
     ios_jit_anon_aliases[idx].jit_rx_alias = 0;  /* set via _set_rx */
+    {
+        uintptr_t lo = (uintptr_t)user_va, hi = (uintptr_t)user_va + size;
+        uintptr_t cur_lo = __atomic_load_n( &ios_anon_va_min, __ATOMIC_RELAXED );
+        if (lo < cur_lo) __atomic_store_n( &ios_anon_va_min, lo, __ATOMIC_RELEASE );
+        uintptr_t cur_hi = __atomic_load_n( &ios_anon_va_max, __ATOMIC_RELAXED );
+        if (hi > cur_hi) __atomic_store_n( &ios_anon_va_max, hi, __ATOMIC_RELEASE );
+    }
     __sync_synchronize();
     /* ml648: retire the slot's previous occupant before it is overwritten, or a
      * stale guest_rx would keep resolving to an RW alias that no longer backs it. */
@@ -5307,10 +5319,27 @@ void ios_jit_anon_alias_set_rx(void *user_va, void *jit_rx_alias)
     }
 }
 
+int ios_jit_anon_alias_may_intersect(uintptr_t start, size_t size)
+{
+    int n = ios_jit_anon_alias_count;
+    uintptr_t lo, hi, end;
+    if (!n || !size) return 0;
+    lo = __atomic_load_n(&ios_anon_va_min, __ATOMIC_ACQUIRE);
+    hi = __atomic_load_n(&ios_anon_va_max, __ATOMIC_ACQUIRE);
+    if (lo >= hi) return 0;
+    end = start > ~(uintptr_t)0 - size ? ~(uintptr_t)0 : start + size;
+    return start < hi && lo < end;
+}
+
 uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)
 {
     int n = ios_jit_anon_alias_count;
+    uintptr_t lo, hi;
     int i;
+    if (!n) return 0;
+    lo = __atomic_load_n(&ios_anon_va_min, __ATOMIC_ACQUIRE);
+    hi = __atomic_load_n(&ios_anon_va_max, __ATOMIC_ACQUIRE);
+    if (fault_addr < lo || fault_addr >= hi) return 0;
     for (i = 0; i < n; i++) {
         if (fault_addr >= ios_jit_anon_aliases[i].user_va &&
             fault_addr <  ios_jit_anon_aliases[i].user_va_end) {
@@ -5324,7 +5353,12 @@ uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)
 uintptr_t ios_jit_anon_alias_lookup_rx(uintptr_t fault_addr)
 {
     int n = ios_jit_anon_alias_count;
+    uintptr_t lo, hi;
     int i;
+    if (!n) return 0;
+    lo = __atomic_load_n(&ios_anon_va_min, __ATOMIC_ACQUIRE);
+    hi = __atomic_load_n(&ios_anon_va_max, __ATOMIC_ACQUIRE);
+    if (fault_addr < lo || fault_addr >= hi) return 0;
     for (i = 0; i < n; i++) {
         if (fault_addr >= ios_jit_anon_aliases[i].user_va &&
             fault_addr <  ios_jit_anon_aliases[i].user_va_end) {
