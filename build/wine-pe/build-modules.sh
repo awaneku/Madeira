@@ -76,6 +76,11 @@ esac
 #   netprofm
 #       the Network List Manager, for services a launcher starts in a game
 #       session
+#   dbgcore
+#       a stub (both exports fail cleanly) for games that ship Microsoft's dbghelp.dll,
+#       whose MiniDumpWriteDump forwards to dbgcore.dll (DR. MATBEN). Installed as
+#       dbgcore-optin.dll, so no session finds it unless madeira.cfg dbgcore = stub
+#       links it in as system32\dbgcore.dll (WineProcessBridge.m madeira_link_dbgcore)
 GAME_MODULES="msvcr70 msvcr71 msvcr80 msvcr90 msvcr100 msvcrt20 msvcrt40 msvcirt
     msvcp60 msvcp70 msvcp71 msvcp80 msvcp90 msvcp100 msvcp120
     vcomp vcomp90 vcomp100 vcomp110 vcomp120 vcomp140
@@ -113,6 +118,8 @@ for m in "$@"; do
         # Wine's d3d9 (on wined3d) ships beside DXMT's d3d9.dll under its own
         # name; madeira.cfg d3d9 = wined3d links it in for a session.
         d3d9-wined3d) targets+=("dlls/d3d9/arm64ec-windows/d3d9.dll"); names+=("d3d9-wined3d.dll"); continue ;;
+        # dbgcore-optin: the stub ships under its own name; madeira.cfg dbgcore = stub links it in.
+        dbgcore) targets+=("dlls/dbgcore/arm64ec-windows/dbgcore.dll"); names+=("dbgcore-optin.dll"); continue ;;
         */*|.*|"") echo "$m: name a module directory under wine/dlls" >&2; exit 1 ;;
     esac
     [ -f "$R/wine/dlls/$m/Makefile.in" ] || { echo "$m: no wine/dlls/$m/Makefile.in" >&2; exit 1; }
@@ -126,6 +133,16 @@ done
 if [ ! -f "$B/config.status" ]; then
     mkdir -p "$B" && (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
 fi
+# A module directory added to configure after this build tree was configured (dbgcore) has no
+# rules in its Makefile yet: configure again, with the same options, so make knows it.
+for t in "${targets[@]}"; do
+    d="${t%/*/*}"
+    if [ -f "$B/Makefile" ] && ! grep -q "^$d/" "$B/Makefile"; then
+        echo "build-modules: $d is new in configure; re-running configure in $B"
+        (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
+        break
+    fi
+done
 # widl looks for stdole2.tlb under aarch64-windows/ when it builds an ARM64EC
 # typelib import (shell32 and others); this tree builds it into arm64ec-windows/.
 mkdir -p "$B/dlls/stdole2.tlb"

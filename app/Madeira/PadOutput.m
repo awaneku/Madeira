@@ -32,6 +32,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "Winios/WiniosGamepad.h"
 #include "Winios/WiniosPadEffects.h"
@@ -59,6 +60,14 @@ static void on_main(dispatch_block_t block)
     else dispatch_async(dispatch_get_main_queue(), block);
 }
 
+/* hunt-pad-output: a level that stays the same is started again before its 30 s end, and a pad that stops being player 1
+ * loses player 1's trigger effects. Off: env.MADEIRA_HUNT_PAD_OUTPUT = 0. */
+static BOOL hunt_pad_output_on(void)
+{
+    const char *e = getenv("MADEIRA_HUNT_PAD_OUTPUT");
+    return !e || strcmp(e, "0") != 0;
+}
+
 // ---------------------------------------------------------------- rumble
 
 @interface MadeiraRumble : NSObject
@@ -67,6 +76,33 @@ static void on_main(dispatch_block_t block)
 - (void)stop;
 - (void)teardown;
 @end
+
+/* haptic-guard (env.MADEIRA_HAPTIC_GUARD = 1; default off): a call on the player or engine of a haptic engine iOS has already stopped
+ * (idle, an audio change, the pad asleep) can raise an NSException instead of returning an error, and uncaught it ends the app. The
+ * engine's stoppedHandler only queues engineLost: on the main queue, so a push queued before it reaches the dead player first. Every
+ * CoreHaptics call of MadeiraRumble goes through this; NO means it raised, and the caller drops that handle's engine so the next rumble
+ * builds a fresh one. Off, the call is made as before.
+ * From BCD 0.1.1024 by thebcd69 (GPL-3.0-only, LICENSE-BCD.md); modified for Madeira 2026-12-23 (switch, log text). */
+static BOOL haptic_guard_on(void)
+{
+    const char *e = getenv("MADEIRA_HAPTIC_GUARD");   // read per call: the first rumble comes long after the game's lines are exported
+    return e && e[0] == '1' && !e[1];
+}
+
+static BOOL MadeiraHapticTry(void (NS_NOESCAPE ^call)(void))
+{
+    if (!haptic_guard_on()) { call(); return YES; }
+    @try {
+        call();
+        return YES;
+    } @catch (NSException *e) {
+        static int said;
+        if (said++ < 8)
+            fprintf(stderr, "[haptic-guard] a rumble call raised %s (%s); the motor's engine is dropped and made again rev=haptic-guard-1\n",
+                    e.name.UTF8String ? e.name.UTF8String : "?", e.reason.UTF8String ? e.reason.UTF8String : "?");
+        return NO;
+    }
+}
 
 @implementation MadeiraRumble {
     __weak GCController *_controller;
@@ -161,6 +197,18 @@ static void on_main(dispatch_block_t block)
     if (g_active) [self push];
 }
 
+/* haptic-guard: a CoreHaptics call on handle i raised (MadeiraHapticTry); forget its engine and player as engineLost:
+ * does, without the restart (the caller goes on) and without counting a strike. */
+- (void)dropEngine:(int)i
+{
+    CHHapticEngine *engine = _engine[i];
+    _engine[i] = nil;   // before stopping: its stoppedHandler then finds nothing to restart
+    _player[i] = nil;
+    _playing[i] = NO;
+    _sent[i] = -1;
+    if (engine) MadeiraHapticTry(^{ [engine stopWithCompletionHandler:nil]; });
+}
+
 - (id<CHHapticPatternPlayer>)playerFor:(int)i
 {
     if (_player[i]) return _player[i];
@@ -187,8 +235,9 @@ static void on_main(dispatch_block_t block)
             [weakSelf engineLost:i engine:weakEngine reason:-1];
         });
     };
-    NSError *error = nil;
-    if (![engine startAndReturnError:&error]) {
+    __block NSError *error = nil;
+    __block BOOL engineStarted = NO;
+    if (!MadeiraHapticTry(^{ NSError *e = nil; engineStarted = [engine startAndReturnError:&e]; error = e; }) || !engineStarted) {
         [self fail:"engine start" error:error];
         return nil;
     }
@@ -204,7 +253,9 @@ static void on_main(dispatch_block_t block)
                                                          parameters:parameters
                                                        relativeTime:0
                                                            duration:30.0];
-    CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:&error];
+    NSError *patternError = nil;
+    CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:&patternError];
+    error = patternError;
     // A PLAIN player only, on this fresh engine. Game controllers refuse the
     // advanced one with "Couldn't communicate with a helper application"
     // (Apple developer forums thread 773615: the engine's connection to
@@ -214,9 +265,10 @@ static void on_main(dispatch_block_t block)
     // player then failed with the same error on both handles and the pad never
     // rumbled. The plain player takes the same intensity control; push
     // restarts it before the 30 s event ends.
-    id<CHHapticPatternPlayer> player = pattern ? [engine createPlayerWithPattern:pattern error:&error] : nil;
+    __block id<CHHapticPatternPlayer> player = nil;
+    if (pattern) MadeiraHapticTry(^{ NSError *e = nil; player = [engine createPlayerWithPattern:pattern error:&e]; error = e; });
     if (!player) {
-        [engine stopWithCompletionHandler:nil];
+        MadeiraHapticTry(^{ [engine stopWithCompletionHandler:nil]; });
         [self fail:"pattern player" error:error];
         return nil;
     }
@@ -231,13 +283,26 @@ static void on_main(dispatch_block_t block)
     return player;
 }
 
-- (void)sendLevel:(float)level to:(id<CHHapticPatternPlayer>)player
+/* NO: the call raised (MadeiraHapticTry); the caller drops the handle's engine. */
+- (BOOL)sendLevel:(float)level to:(id<CHHapticPatternPlayer>)player
 {
     CHHapticDynamicParameter *intensity =
         [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
                                                         value:level
                                                  relativeTime:0];
-    [player sendParameters:@[intensity] atTime:CHHapticTimeImmediate error:nil];
+    return MadeiraHapticTry(^{ [player sendParameters:@[intensity] atTime:CHHapticTimeImmediate error:nil]; });
+}
+
+/* (hunt-pad-output) push runs only when the game changes a level, so a steady one needs this to be started again. */
+- (void)renewLater:(int)i
+{
+    if (!hunt_pad_output_on()) return;
+    CFAbsoluteTime started = _startedAt[i];
+    __weak MadeiraRumble *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 26 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        MadeiraRumble *rumble = weakSelf;
+        if (rumble && rumble->_playing[i] && rumble->_startedAt[i] == started) [rumble push];
+    });
 }
 
 - (void)push
@@ -245,7 +310,8 @@ static void on_main(dispatch_block_t block)
     for (int i = 0; i < 2; i++) {
         float level = g_active ? _want[i] : 0;
         if (level < 0.5f / 255.0f) {
-            if (_playing[i]) [_player[i] stopAtTime:CHHapticTimeImmediate error:nil];
+            id<CHHapticPatternPlayer> playing = _playing[i] ? _player[i] : nil;
+            if (playing && !MadeiraHapticTry(^{ [playing stopAtTime:CHHapticTimeImmediate error:nil]; })) [self dropEngine:i];
             _playing[i] = NO;
             _sent[i] = 0;
             continue;
@@ -254,27 +320,41 @@ static void on_main(dispatch_block_t block)
         if (!player) continue;
         // A plain player does not loop: start it again well before its 30 s event ends.
         if (_playing[i] && CFAbsoluteTimeGetCurrent() - _startedAt[i] > 25.0) {
-            [player stopAtTime:CHHapticTimeImmediate error:nil];
+            if (!MadeiraHapticTry(^{ [player stopAtTime:CHHapticTimeImmediate error:nil]; })) {
+                [self dropEngine:i];
+                continue;
+            }
             _playing[i] = NO;
         }
         if (!_playing[i]) {
-            NSError *error = nil;
-            [self sendLevel:level to:player];
-            if (![player startAtTime:CHHapticTimeImmediate error:&error]) {
+            __block NSError *error = nil;
+            __block BOOL started = NO;
+            if (![self sendLevel:level to:player]) {
+                [self dropEngine:i];
+                continue;
+            }
+            if (!MadeiraHapticTry(^{ NSError *e = nil; started = [player startAtTime:CHHapticTimeImmediate error:&e]; error = e; }) || !started) {
                 // Drop this handle's engine: the next try (after the back-off)
                 // builds a fresh one instead of starting a dead player again.
                 CHHapticEngine *engine = _engine[i];
                 _engine[i] = nil;   // before stopping: its stoppedHandler then finds nothing to restart
                 _player[i] = nil;
-                [engine stopWithCompletionHandler:nil];
+                MadeiraHapticTry(^{ [engine stopWithCompletionHandler:nil]; });
                 [self fail:"player start" error:error];
                 continue;
             }
             _playing[i] = YES;
             _startedAt[i] = CFAbsoluteTimeGetCurrent();
-            [self sendLevel:level to:player];
+            [self renewLater:i];   // (hunt-pad-output)
+            if (![self sendLevel:level to:player]) {
+                [self dropEngine:i];
+                continue;
+            }
         } else if (level != _sent[i]) {
-            [self sendLevel:level to:player];
+            if (![self sendLevel:level to:player]) {
+                [self dropEngine:i];
+                continue;
+            }
         }
         _sent[i] = level;
     }
@@ -296,7 +376,8 @@ static void on_main(dispatch_block_t block)
 - (void)stop
 {
     for (int i = 0; i < 2; i++) {
-        if (_playing[i]) [_player[i] stopAtTime:CHHapticTimeImmediate error:nil];
+        id<CHHapticPatternPlayer> playing = _playing[i] ? _player[i] : nil;
+        if (playing && !MadeiraHapticTry(^{ [playing stopAtTime:CHHapticTimeImmediate error:nil]; })) [self dropEngine:i];
         _playing[i] = NO;
         _sent[i] = -1;
     }
@@ -309,7 +390,7 @@ static void on_main(dispatch_block_t block)
         CHHapticEngine *engine = _engine[i];
         _engine[i] = nil;           // before stopping: its stoppedHandler then finds nothing to restart
         _player[i] = nil;
-        [engine stopWithCompletionHandler:nil];
+        if (engine) MadeiraHapticTry(^{ [engine stopWithCompletionHandler:nil]; });
     }
 }
 @end
@@ -448,6 +529,133 @@ static void apply_hid(GCController *controller, const struct winios_hidpad_outpu
     g_applied_valid = 1;
 }
 
+// -------------------------------------------------- phone-rumble
+
+/* phone-rumble: with no controller connected, player 1's rumble plays on the iPhone itself, so touch controls shake too.
+ * An iPad has no such motor and stays still. One haptic engine, made at the first rumble and dropped when iOS stops it.
+ * Off: env.MADEIRA_PHONE_RUMBLE = 0. The idea is from BCD (thebcd69/bcd-games); written for Madeira 2026-12-24. */
+static CHHapticEngine *g_phone_engine;
+static id<CHHapticPatternPlayer> g_phone_player;
+static BOOL g_phone_playing;
+static float g_phone_sent = -1;
+static unsigned int g_phone_failures, g_phone_logged;
+static unsigned long g_phone_round;     // a newer start or stop makes an older renewal do nothing
+
+static BOOL phone_rumble_on(void)
+{
+    static int has_motor = -1;
+    const char *e = getenv("MADEIRA_PHONE_RUMBLE");   // read per change: the game's own lines are exported at its start
+    if (e && !strcmp(e, "0")) return NO;
+    if (has_motor < 0) has_motor = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+    return has_motor && g_phone_failures < RUMBLE_GIVE_UP;
+}
+
+/* CoreHaptics can raise on an engine iOS has just stopped; this path is new, so it is always caught. */
+static BOOL phone_try(void (NS_NOESCAPE ^call)(void))
+{
+    @try { call(); return YES; } @catch (NSException *e) { return NO; }
+}
+
+static void phone_drop(void)
+{
+    CHHapticEngine *engine = g_phone_engine;
+    g_phone_engine = nil;
+    g_phone_player = nil;
+    g_phone_playing = NO;
+    g_phone_sent = -1;
+    g_phone_round++;
+    if (engine) phone_try(^{ [engine stopWithCompletionHandler:nil]; });
+}
+
+static void phone_failed(const char *what)
+{
+    g_phone_failures++;
+    if (g_phone_logged++ < PAD_LOG_LIMIT)
+        fprintf(stderr, "[phone-rumble] %s failed (%u)\n", what, g_phone_failures);
+    phone_drop();
+}
+
+static void phone_stop(void)
+{
+    if (g_phone_playing) phone_try(^{ [g_phone_player stopAtTime:CHHapticTimeImmediate error:nil]; });
+    g_phone_playing = NO;
+    g_phone_sent = -1;
+    g_phone_round++;
+}
+
+static BOOL phone_make(void)
+{
+    __block CHHapticEngine *engine = nil;
+    __block id<CHHapticPatternPlayer> player = nil;
+    __weak CHHapticEngine *weak;
+    CHHapticEvent *event;
+    CHHapticPattern *pattern;
+
+    if (g_phone_player) return YES;
+    phone_try(^{ engine = [[CHHapticEngine alloc] initAndReturnError:nil]; });
+    if (!engine) { phone_failed("engine"); return NO; }
+    engine.playsHapticsOnly = YES;
+    weak = engine;
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weak && g_phone_engine == weak) phone_drop(); });
+    };
+    engine.resetHandler = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weak && g_phone_engine == weak) phone_drop(); });
+    };
+    event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                          parameters:@[
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f],
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.4f],
+    ]
+                                        relativeTime:0
+                                            duration:30.0];
+    pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:nil];
+    phone_try(^{ if ([engine startAndReturnError:nil] && pattern) player = [engine createPlayerWithPattern:pattern error:nil]; });
+    g_phone_engine = engine;
+    if (!player) { phone_failed("player"); return NO; }
+    g_phone_player = player;
+    if (g_phone_logged++ < PAD_LOG_LIMIT) fprintf(stderr, "[phone-rumble] the phone itself rumbles (no controller)\n");
+    return YES;
+}
+
+static BOOL phone_level(float level)
+{
+    CHHapticDynamicParameter *p =
+        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                                                        value:level
+                                                 relativeTime:0];
+    return phone_try(^{ [g_phone_player sendParameters:@[p] atTime:CHHapticTimeImmediate error:nil]; });
+}
+
+static void phone_push(float low, float high)
+{
+    float level = fmaxf(low, high);
+    __block BOOL ok = NO;
+    unsigned long round;
+
+    if (level <= 0 || !phone_rumble_on()) { phone_stop(); return; }
+    if (g_phone_playing && level == g_phone_sent) return;
+    if (!phone_make()) return;
+    if (!g_phone_playing) {
+        if (!phone_try(^{ ok = [g_phone_player startAtTime:CHHapticTimeImmediate error:nil]; }) || !ok) {
+            phone_failed("start");
+            return;
+        }
+        g_phone_playing = YES;
+        g_phone_failures = 0;
+        round = ++g_phone_round;
+        // The event lasts 30 s: a rumble that holds is started again before that.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            float held = g_phone_sent;
+            if (round != g_phone_round || !g_phone_playing || !g_active) return;
+            phone_stop();
+            phone_push(held, held);
+        });
+    }
+    if (!phone_level(level)) { phone_failed("level"); return; }
+    g_phone_sent = level;
+}
+
 static void pad_output_apply(void)
 {
     struct winios_hidpad_output out;
@@ -462,7 +670,7 @@ static void pad_output_apply(void)
     for (i = 0; i < PAD_SLOTS; i++) {
         struct winios_gamepad_vibration motors;
         float low = 0, high = 0;
-        if (!g_rumble[i]) continue;
+        if (!g_rumble[i] && (i || g_slot[0])) continue;   // phone-rumble: slot 0 without a pad is the phone
         if (g_xinput && winios_gamepad_get_vibration(i, &motors)) {
             low = winios_xinput_level(motors.left);
             high = winios_xinput_level(motors.right);
@@ -473,7 +681,8 @@ static void pad_output_apply(void)
         }
         if ((low > 0 || high > 0) && g_logged_rumble++ < PAD_LOG_LIMIT)
             fprintf(stderr, "[hidpad-out] ml2107 slot %d rumble low %.2f high %.2f\n", i, low, high);
-        [g_rumble[i] setLow:low high:high];
+        if (g_rumble[i]) [g_rumble[i] setLow:low high:high];
+        else phone_push(low, high);
     }
     if (g_hid && g_slot[0]) apply_hid(g_slot[0], &out);
 
@@ -496,8 +705,11 @@ void madeira_pad_output_configure(int xinput, int hid)
         winios_gamepad_set_rumble_caps(g_xinput);
         winios_pad_output_set_notify(g_xinput || g_hid ? pad_output_notify : NULL);
         fprintf(stderr, "[hidpad-out] ml2106 session output: xinput-rumble=%d hid=%d\n", g_xinput, g_hid);
-        if (!g_xinput && !g_hid)
+        g_phone_failures = 0;
+        if (!g_xinput && !g_hid) {
             for (i = 0; i < PAD_SLOTS; i++) [g_rumble[i] stop];
+            phone_drop();
+        }
         pad_output_apply();
     });
 }
@@ -508,7 +720,9 @@ void madeira_pad_output_set_slot(int slot, GCController *controller)
         if (slot < 0 || slot >= PAD_SLOTS || g_slot[slot] == controller) return;
         [g_rumble[slot] teardown];
         g_rumble[slot] = nil;
+        if (slot == 0 && g_slot[0] && hunt_pad_output_on()) triggers_off(g_slot[0]);   // (hunt-pad-output) it may stay on as another player
         g_slot[slot] = controller;
+        if (controller && slot == 0) phone_drop();   // phone-rumble: the pad takes over
         if (controller) g_rumble[slot] = [[MadeiraRumble alloc] initWithController:controller slot:slot];
         if (slot == 0) {
             g_applied_valid = 0;    // a new player 1 gets the whole state
@@ -530,6 +744,28 @@ void madeira_pad_output_set_active(int active)
             return;
         }
         for (i = 0; i < PAD_SLOTS; i++) [g_rumble[i] stop];
+        phone_drop();
         if (g_hid && g_slot[0]) triggers_off(g_slot[0]);
+    });
+}
+
+/* The game session is over (a normal exit, or a crash that came back to the
+ * library): nothing is left to send rumble, so every motor stops, the trigger
+ * effects go off, and the stored XInput motor speeds go to 0 so the next session
+ * does not start with the dead game's last value. Without this a crashed game
+ * leaves its last XInputSetState/DualSense report playing (the 30 s plain
+ * players are restarted every 25 s while the level stays up). Off: env.MADEIRA_PAD_OUTPUT_END = 0. */
+void madeira_pad_output_session_end(void)
+{
+    on_main(^{
+        int i;
+        for (i = 0; i < PAD_SLOTS; i++) {
+            winios_gamepad_set_vibration(i, 0, 0);
+            [g_rumble[i] stop];
+        }
+        phone_drop();
+        if (g_slot[0] && g_triggers_set) triggers_off(g_slot[0]);
+        g_triggers_set = 0;
+        fprintf(stderr, "[hidpad-out] ml2108 session end: rumble and trigger effects stopped\n");
     });
 }

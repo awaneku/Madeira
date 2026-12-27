@@ -12,6 +12,8 @@
 set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$R/dxmt"
+# The pinned DXMT commit already holds every patch in this folder (its .madeira-patches file says so).
+if [ "${1:-}" != --revert ] && [ -f "$S/.madeira-patches" ]; then echo "dxmt-patches: in the pinned commit"; exit 0; fi
 shopt -s nullglob
 patches=("$R"/build/dxmt-patches/*.patch)
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).

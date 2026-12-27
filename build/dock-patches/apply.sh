@@ -12,6 +12,8 @@
 set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$R/madeira-dock"
+# The pinned Madeira Dock commit already holds every patch in this folder (its .madeira-patches file says so).
+if [ "${1:-}" != --revert ] && [ -f "$S/.madeira-patches" ]; then echo "dock-patches: in the pinned commit"; exit 0; fi
 shopt -s nullglob
 patches=("$R"/build/dock-patches/*.patch)
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).
