@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Madeira <madeira@local>
+Date: Mon, 28 Dec 2026 00:00:00 +0000
+Subject: [PATCH] dxmt: cap task_scheduler workers and default to below-normal QoS
+
+Avoid spawning 2*NCPU TIME_CRITICAL workers that contend with render/encode/audio
+threads on Apple Silicon P-cores. Override with DXMT_TASK_THREADS (1..32) and
+DXMT_TASKS_TIME_CRITICAL=1.
+---
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 48cc71ba..576eb004 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -4,7 +4,12 @@
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
+ #include <atomic>
++#include <cstdlib>
+ #include <queue>
++
++#ifndef THREAD_PRIORITY_BELOW_NORMAL
++#define THREAD_PRIORITY_BELOW_NORMAL (-1)
++#endif
+ #include <unordered_map>
+ 
+ namespace dxmt {
+@@ -59,9 +64,18 @@ private:
+ };
+ 
+ template <typename Task> task_scheduler<Task>::task_scheduler() {
+-  max_threads = dxmt::thread::hardware_concurrency() * 2;
++  unsigned hw = dxmt::thread::hardware_concurrency();
++  if (!hw)
++    hw = 4;
++  uint64_t cap = hw <= 4 ? 2 : (hw / 2 < 4 ? hw / 2 : 4);
++  if (auto e = env::getEnvVar("DXMT_TASK_THREADS"); !e.empty()) {
++    unsigned long n = std::strtoul(e.c_str(), nullptr, 10);
++    if (n >= 1 && n <= 32)
++      cap = n;
++  }
++  max_threads = cap;
+   workers_.reserve(max_threads);
+-  threads = 2;
++  threads = max_threads < 2 ? max_threads : 2;
+ 
+   for (unsigned i = 0; i < threads; i++) {
+     workers_.emplace_back([this]() { worker_func(); });
+@@ -95,7 +109,9 @@ void
+ task_scheduler<Task>::worker_func() {
+   struct task_trait<Task> task_trait;
+   std::vector<Task> continuation_buffer;
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  static const bool time_crit = env::getEnvVar("DXMT_TASKS_TIME_CRITICAL") == "1";
++  SetThreadPriority(GetCurrentThread(),
++                    time_crit ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_BELOW_NORMAL);
+   while (!destroyed.load()) {
+     Task task;
+     {

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Madeira <madeira@local>
+Date: Mon, 28 Dec 2026 00:00:00 +0000
+Subject: [PATCH] fex: boost sweeper thread priority while IosCodeBufferSweepGate is raised
+
+Prevent JIT entry funnels from spinning in user space behind a preempted sweeper
+on iOS by temporarily raising thread priority to THREAD_PRIORITY_HIGHEST (2).
+---
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index b3096c617..e8529c238 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -596,6 +596,9 @@ namespace CPU {
+    *    self-migration path under an even richer lock context. */
+   extern "C" {
+   __attribute__((used)) uint64_t IosCodeBufferSweepGate = 0;
++  __declspec(dllimport) void* __stdcall GetCurrentThread(void);
++  __declspec(dllimport) int __stdcall GetThreadPriority(void*);
++  __declspec(dllimport) int __stdcall SetThreadPriority(void*, int);
+   }
+ 
+   namespace {
+@@ -799,6 +802,10 @@ namespace CPU {
+       }
+     }
+ 
++    // Boost sweeper priority while the Dekker gate is raised so JIT entry funnels do not spin behind a preempted sweeper.
++    int PrevPrio = GetThreadPriority(GetCurrentThread());
++    bool Boosted = (PrevPrio != 0x7fffffff && PrevPrio < 2 && SetThreadPriority(GetCurrentThread(), 2));
++
+     __atomic_store_n(&IosCodeBufferSweepGate, 1, __ATOMIC_SEQ_CST);
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+ 
+@@ -829,6 +836,9 @@ namespace CPU {
+ 
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     __atomic_store_n(&IosCodeBufferSweepGate, 0, __ATOMIC_SEQ_CST);
++    if (Boosted) {
++      SetThreadPriority(GetCurrentThread(), PrevPrio);
++    }
+     IosSweepLastGen.store(Gen, std::memory_order_relaxed);
+     IosSweepLastSkipped.store(InSimSkip + SigPinSkip + Raced + EndedNotYet, std::memory_order_relaxed);   /* ml1106 */
+     IosSweepBusy.store(0, std::memory_order_release);

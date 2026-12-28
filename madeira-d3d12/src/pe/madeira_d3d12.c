@@ -2351,7 +2351,8 @@ struct mad_queue {
     HANDLE sub_thread;
     CRITICAL_SECTION sub_lock;
     CONDITION_VARIABLE sub_work, sub_idle;
-    struct mad_subjob *sub_head, *sub_tail;
+    struct mad_subjob *sub_head, *sub_tail, *sub_free;
+    unsigned sub_nfree;
     int sub_busy, sub_quit;
     CONDITION_VARIABLE sub_presented; LONG sub_presents;   /* ml1121: queued presents not yet done */
     /* ml1134: fence-chain = 6. Every encoder updates its own fence from this
@@ -2400,10 +2401,13 @@ static ULONG STDMETHODCALLTYPE queue_Release(ID3D12CommandQueue *This) {
         struct mad_device *d = q->device;
         unsigned i;
         if (q->sub_thread) {   /* ml1120: finish the FIFO, then stop the worker */
+            struct mad_subjob *fj;
             mad_queue_drain(q);
             EnterCriticalSection(&q->sub_lock); q->sub_quit = 1; WakeAllConditionVariable(&q->sub_work); LeaveCriticalSection(&q->sub_lock);
             WaitForSingleObject(q->sub_thread, 10000);
             CloseHandle(q->sub_thread); q->sub_thread = NULL;
+            while ((fj = q->sub_free)) { q->sub_free = *(struct mad_subjob **)fj; free(fj); }
+            q->sub_nfree = 0;
             DeleteCriticalSection(&q->sub_lock);
         }
         mad_queue_flush(q);                          /* ml884: never free a queue holding an open batch */
@@ -11849,9 +11853,43 @@ struct mad_subjob {
     struct mad_subjob *next;
     int kind;
     UINT count; struct mad_list **lists;   /* ECL: validated, AddRef'd, inflight counted */
+    struct mad_list *inline_list;          /* single-list ECL avoids extra tail allocation */
+    int pooled;
     ID3D12Fence *fence; UINT64 value;      /* SIGNAL / WAIT: AddRef'd */
     struct mad_swapchain *swap; UINT index;   /* PRESENT (ml1121): no reference held -- swap_Release drains the queue first */
 };
+#define MAD_SUBJOB_POOL_MAX 64
+static struct mad_subjob *mad_subjob_alloc(struct mad_queue *q, UINT ecl_count) {
+    struct mad_subjob *j = NULL;
+    if (ecl_count <= 1) {
+        EnterCriticalSection(&q->sub_lock);
+        if ((j = q->sub_free)) {
+            q->sub_free = j->next;
+            q->sub_nfree--;
+        }
+        LeaveCriticalSection(&q->sub_lock);
+        if (j) { memset(j, 0, sizeof *j); j->pooled = 1; return j; }
+        j = calloc(1, sizeof *j);
+        if (j) j->pooled = 1;
+        return j;
+    }
+    return calloc(1, sizeof *j + ecl_count * sizeof(struct mad_list *));
+}
+static void mad_subjob_free(struct mad_queue *q, struct mad_subjob *j) {
+    if (!j) return;
+    if (j->pooled) {
+        EnterCriticalSection(&q->sub_lock);
+        if (q->sub_nfree < MAD_SUBJOB_POOL_MAX) {
+            j->next = q->sub_free;
+            q->sub_free = j;
+            q->sub_nfree++;
+            LeaveCriticalSection(&q->sub_lock);
+            return;
+        }
+        LeaveCriticalSection(&q->sub_lock);
+    }
+    free(j);
+}
 static void mad_sub_enqueue(struct mad_queue *q, struct mad_subjob *j) {
     j->next = NULL;
     EnterCriticalSection(&q->sub_lock);
@@ -11871,10 +11909,11 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
     if (g_vt_on < 0) mad_vt_load();   /* madeira-bcd vis-trace / readback-far */
     if (g_sd_state > 0 && g_qtrace) mad_qtrace("ExecuteCommandLists", q, NULL, 0, count);   /* madeira-bcd */
     if (q && q->sub_thread) {   /* ml1120: validate here, replay on the worker */
-        struct mad_subjob *j = calloc(1, sizeof *j + (count ? count : 1) * sizeof(struct mad_list *));
+        struct mad_subjob *j = mad_subjob_alloc(q, count);
         if (j) {
             UINT i, n = 0;
-            j->kind = MAD_SUB_ECL; j->lists = (struct mad_list **)(j + 1);
+            j->kind = MAD_SUB_ECL;
+            j->lists = (count <= 1) ? &j->inline_list : (struct mad_list **)(j + 1);
             for (i = 0; i < count; i++) {
                 struct mad_list *l = (struct mad_list *)lists[i];
                 if (!l) continue;
@@ -11974,7 +12013,7 @@ struct mad_cbmeta { obj_handle_t cb; unsigned lists; UINT64 cmds; };
 #define MAD_CBMETA_N 64
 static struct mad_cbmeta g_cbmeta[MAD_CBMETA_N];
 static volatile LONG g_cbmeta_i, g_cbmeta_lock;
-static void mad_cbmeta_lock_acq(void) { while (InterlockedCompareExchange(&g_cbmeta_lock, 1, 0)) YieldProcessor(); }
+static void mad_cbmeta_lock_acq(void) { while (g_cbmeta_lock || InterlockedCompareExchange(&g_cbmeta_lock, 1, 0)) YieldProcessor(); }
 static void mad_cbmeta_lock_rel(void) { InterlockedExchange(&g_cbmeta_lock, 0); }
 static void mad_cbmeta_put(obj_handle_t cb, unsigned lists, UINT64 cmds) {
     LONG i;
@@ -12008,11 +12047,11 @@ static int mad_cbmeta_take(obj_handle_t cb, struct mad_cbmeta *out) {
 /* ml1108: where does the frame go? GPU busy (union of command-buffer GPU
  * intervals), CPU time blocked in retire, presents -- logged every 5 s from
  * Present. Off with madeira.cfg perf-log = 0. */
-static LONG g_perf_lock; static int g_perf_enabled = -1;
+static volatile LONG g_perf_lock; static int g_perf_enabled = -1;
 static double g_perf_gpu_sum, g_perf_gpu_union, g_perf_last_end, g_perf_first_start, g_perf_wait_s;
 static LONG g_perf_cbs, g_perf_presents; static LONGLONG g_perf_t0;
 
-static void mad_perf_lock(void) { while (InterlockedCompareExchange(&g_perf_lock, 1, 0)) YieldProcessor(); }
+static void mad_perf_lock(void) { while (g_perf_lock || InterlockedCompareExchange(&g_perf_lock, 1, 0)) YieldProcessor(); }
 static void mad_perf_unlock(void) { InterlockedExchange(&g_perf_lock, 0); }
 static void mad_perf_cb(obj_handle_t cb, double wait_s) {
     struct { UINT64 cb; double start, end; } t; struct madeira_ctl_args a;
@@ -12529,7 +12568,7 @@ static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fenc
     static unsigned said;
     if (!f) return E_INVALIDARG;
     if (((struct mad_queue *)This)->sub_thread) {   /* ml1120: the worker waits for the signal's COMMIT, in FIFO order */
-        struct mad_subjob *j = calloc(1, sizeof *j);
+        struct mad_subjob *j = mad_subjob_alloc((struct mad_queue *)This, 0);
         if (j) {
             j->kind = MAD_SUB_WAIT; j->fence = fence; j->value = value;
             ID3D12Fence_AddRef(fence);
@@ -12603,7 +12642,7 @@ static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This, ID3D12Fe
         do { cur = sf->submitted; } while ((UINT64)cur < value && InterlockedCompareExchange64(&sf->submitted, (LONG64)value, cur) != cur);
     }
     if (q->sub_thread) {   /* ml1120 */
-        struct mad_subjob *j = calloc(1, sizeof *j);
+        struct mad_subjob *j = mad_subjob_alloc(q, 0);
         if (j) {
             j->kind = MAD_SUB_SIGNAL; j->fence = fence; j->value = value;
             ID3D12Fence_AddRef(fence);
@@ -12821,7 +12860,7 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
         QueryPerformanceCounter(&t1);
         InterlockedExchangeAdd64(&g_perf_worker_ticks, t1.QuadPart - t0.QuadPart);
         InterlockedIncrement(&g_perf_jobs);
-        free(j);
+        mad_subjob_free(q, j);
 
         EnterCriticalSection(&q->sub_lock);
         q->sub_busy = 0;
@@ -25684,7 +25723,7 @@ static HRESULT swap_Present_inner(IDXGISwapChain4 *T, UINT sync, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return S_OK;
     if (!s->nbuf) return DXGI_ERROR_INVALID_CALL;
     if (q && q->sub_thread) {   /* ml1121: queue the present behind this frame's lists and return */
-        struct mad_subjob *j = calloc(1, sizeof *j);
+        struct mad_subjob *j = mad_subjob_alloc(q, 0);
         if (j) {
             j->kind = MAD_SUB_PRESENT; j->swap = s; j->index = s->index;
             s->index = (s->index + 1) % s->nbuf;   /* GetCurrentBackBufferIndex moves on at once, as on Windows */

@@ -79,10 +79,7 @@ static int mbg_draining(void) {
 }
 
 static int mbg_inactive_now(void) {
-    pthread_mutex_lock(&mbg_lock);
-    int v = mbg_inactive;
-    pthread_mutex_unlock(&mbg_lock);
-    return v;
+    return atomic_load_explicit(&mbg_inactive, memory_order_acquire);
 }
 
 /* Looked up only while inactive, never on the active render path. */
@@ -160,7 +157,7 @@ static void mbg_wait(void) {
  * (build/mesa-ios/patches, looked up in the app and weak there). Not installed or active: returns at once. */
 __attribute__((used, visibility("default")))
 void madeira_metal_gate_wait(void) {
-    if (![NSThread isMainThread]) mbg_wait();
+    if (pthread_main_np() == 0) mbg_wait();
 }
 
 /* ---- (gpu-meter-vk) GPU busy time for every way a game draws ------------

@@ -1507,32 +1507,41 @@ static void *ios_pool_warmer_thread( void *arg )
                 static int zone_bad, zone_announced;
                 if (!zone_bad && (!ios_lean_diag_virtual() || cycle == 1 || (cycle % 30) == 0))   /* madeira-bcd lean-diag */
                 {
-                    struct timeval t0, t1;
-                    int ok;
-                    gettimeofday( &t0, NULL );
-                    ok = malloc_zone_check( NULL );
-                    gettimeofday( &t1, NULL );
+                    static int heap_check = -1;
+                    if (heap_check < 0)
                     {
-                        long ms = (t1.tv_sec - t0.tv_sec) * 1000
-                                + (t1.tv_usec - t0.tv_usec) / 1000;
-                        if (!ok)
+                        const char *hc = getenv( "MADEIRA_HEAP_CHECK" );
+                        heap_check = hc && *hc && strcmp( hc, "0" ) != 0;
+                    }
+                    if (heap_check)
+                    {
+                        struct timeval t0, t1;
+                        int ok;
+                        gettimeofday( &t0, NULL );
+                        ok = malloc_zone_check( NULL );
+                        gettimeofday( &t1, NULL );
                         {
-                            zone_bad = 1;
-                            dprintf(2, "[zone-check] *** HOST MALLOC ZONE FIRST FAILED AT cycle=%u "
-                                       "(%ld ms) — corruption happened within the last ~2s; read the "
-                                       "log immediately above this line rev=ml566\n", cycle, ms);
-                        }
-                        else if (!zone_announced)
-                        {
-                            zone_announced = 1;
-                            dprintf(2, "[zone-check] armed and PASSING at cycle=%u (%ld ms per check) "
-                                       "rev=ml566\n", cycle, ms);
-                        }
-                        else if (ios_lean_diag_virtual())   /* madeira-bcd lean-diag: what each (now rare) check costs */
-                        {
-                            static unsigned lean_said;
-                            if (lean_said++ < 60)
-                                dprintf(2, "[lean-diag] zone-check passed at cycle=%u in %ld ms\n", cycle, ms);
+                            long ms = (t1.tv_sec - t0.tv_sec) * 1000
+                                    + (t1.tv_usec - t0.tv_usec) / 1000;
+                            if (!ok)
+                            {
+                                zone_bad = 1;
+                                dprintf(2, "[zone-check] *** HOST MALLOC ZONE FIRST FAILED AT cycle=%u "
+                                           "(%ld ms) — corruption happened within the last ~2s; read the "
+                                           "log immediately above this line rev=ml566\n", cycle, ms);
+                            }
+                            else if (!zone_announced)
+                            {
+                                zone_announced = 1;
+                                dprintf(2, "[zone-check] armed and PASSING at cycle=%u (%ld ms per check) "
+                                           "rev=ml566\n", cycle, ms);
+                            }
+                            else if (ios_lean_diag_virtual())   /* madeira-bcd lean-diag: what each (now rare) check costs */
+                            {
+                                static unsigned lean_said;
+                                if (lean_said++ < 60)
+                                    dprintf(2, "[lean-diag] zone-check passed at cycle=%u in %ld ms\n", cycle, ms);
+                            }
                         }
                     }
                 }
@@ -28954,6 +28963,8 @@ static int ios_swap_x64_policy( void )
     }
     return policy;
 }
+volatile int ios_swap_file_mappings_active = 0;
+
 static unsigned ios_swap_map_first;   /* ml2021: the extent index a map call started at (a call may add several) */
 /* One extent of the tier at [hs, hs+len), pool offset `off` (IOS_DONOR_FLAG for the pool). */
 static void ios_swap_record( char *hs, size_t len, uint64_t off, size_t key )
@@ -29051,6 +29062,7 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
         return ios_swap_n > ios_swap_map_first ? IOS_SW_BACKED : IOS_SW_MAPFAIL;
     }
     ios_swap_record( hs, len, off, size );
+    __atomic_store_n( &ios_swap_file_mappings_active, 1, __ATOMIC_RELEASE );
 mapped:
     ios_swap_backs++;
     /* ml1081: NO page touches under virtual_mutex. ml1078's first-touch timing loop

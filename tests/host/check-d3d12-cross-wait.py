@@ -51,6 +51,7 @@ struct mad_subjob { int kind; ID3D12Fence *fence; UINT64 value; };
 struct mad_fence_job { UINT64 serial; ID3D12Fence *fence; UINT64 value; obj_handle_t cbs[16]; unsigned ncbs; };
 struct mad_device { int gpu_event, ncap; CRITICAL_SECTION fence_lock; HANDLE fence_wake, fence_thread; DWORD fence_tid; struct mad_fence_job *fence_jobs; unsigned nfence_jobs, fence_jobs_cap; volatile LONG64 gpu_serial_committed; };
 struct mad_queue { struct mad_device *device; CRITICAL_SECTION submit_lock; UINT64 last_serial, batches; volatile LONG64 wait_serial; HANDLE sub_thread; obj_handle_t pending[16]; unsigned npending; };
+static struct mad_subjob *mad_subjob_alloc(struct mad_queue *q, UINT c) { (void)q; (void)c; return calloc(1, sizeof(struct mad_subjob)); }
 struct mad_fence { CRITICAL_SECTION lock; UINT64 value; volatile LONG64 submitted, committed, committed_serial; struct mad_queue *volatile sig_q; volatile LONG64 sig_value, sig_batch; };
 static int mad_grow(void **p, unsigned *cap, unsigned n, size_t z) { if (n > *cap) { *p = realloc(*p, n * z); *cap = n; } return 1; }
 /* An open batch of queue A, committed by whoever flushes first. */

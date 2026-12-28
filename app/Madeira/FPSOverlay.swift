@@ -647,6 +647,7 @@ struct FPSOverlay: View {
     @State private var visible: Bool = true
     @State private var timer: Timer? = nil
     @State private var displayTimer: Timer? = nil
+    @State private var appInBackground: Bool = false
     /// Mirrors DXMT's g_madeira_vsync_mode (read per present, live-safe).
     /// 1 = locked 60, 0 = display max (120 ProMotion), 2 = raw (frame-skip
     /// mailbox — game unthrottled, panel shows ≤ display rate), 3 = locked 30
@@ -766,6 +767,15 @@ struct FPSOverlay: View {
         .onTapGesture { visible.toggle() }
         .onAppear { startTimers() }
         .onDisappear { stopTimers() }
+        .onChange(of: visible) { _, _ in startTimers() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            appInBackground = true
+            stopTimers()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            appInBackground = false
+            startTimers()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             memoryWarningUntil = CFAbsoluteTimeGetCurrent() + 10
             memoryWarning = true
@@ -946,12 +956,27 @@ struct FPSOverlay: View {
 
     private func startTimers() {
         stopTimers()
+        guard !appInBackground else { return }
         let now = CFAbsoluteTimeGetCurrent()
         let c = ObeliskLinuxSession.sessionShownFrames()
         samples = [(now, c)]
         presentCount = c
         vsyncMode = madeira_get_vsync_locked()
         if !ObeliskLinuxSession.shared.isGameSession { ProMotionIntent.apply(mode: vsyncMode) }
+
+        memMB = readFootprintMB()
+        memHeadroomMB = readHeadroomMB(footprintMB: memMB)
+        thermalState = ProcessInfo.processInfo.thermalState
+
+        guard visible else {
+            // Collapsed dot only shows memoryLowNow: poll memory lightly at 0.5 Hz.
+            displayTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+                memMB = readFootprintMB()
+                memHeadroomMB = readHeadroomMB(footprintMB: memMB)
+                if memoryWarning && CFAbsoluteTimeGetCurrent() > memoryWarningUntil { memoryWarning = false }
+            }
+            return
+        }
 
         // 100ms sampling — keeps the buffer fresh
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
@@ -966,8 +991,6 @@ struct FPSOverlay: View {
         }
 
         // 250ms display refresh — computes adaptive-window FPS
-        memMB = readFootprintMB()
-        memHeadroomMB = readHeadroomMB(footprintMB: memMB)
         displayTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
             fps = computeAdaptiveFPS()
             // ml606: piggybacks on the existing tick, so it costs one extra

@@ -1323,7 +1323,7 @@ OVERLAY = {
                 "note": "0 refuses the Windows Media video transform again, as before: the WMVideo Decoder DMO and MFT cannot be "
                         "created. By default they decode WMV1/2/3, WMVA and WVC1 with libavcodec. WMA is unaffected."},
     "env.MADEIRA_WG_64BIT": {"category": "Media", "title": "Media: 64-bit winegstreamer parser",
-                "note": "Default: 64-bit (ARM64EC) processes get winegstreamer's unix table for WMA/MFT transforms (H.264, AAC, WMV), while 64-bit wg_parser is opt-in (1 or env.MADEIRA_MF_CPU_VIDEO = 1). 0 restores the stub table."},
+                "note": "Default: 64-bit (ARM64EC) processes get winegstreamer's unix table for WMA/MFT transforms (H.264, AAC, WMV) and wg_parser. 0 restores the stub table and disables 64-bit wg_parser."},
     "env.MADEIRA_WG_VIDEO": {"category": "Media", "title": "Media: MP4 video",
                 "note": "0 limits the media parser to MP3/WAV; by default MP4 with H.264/HEVC video decodes through VideoToolbox and AAC audio decodes through AudioToolbox."},
     "env.MADEIRA_WOW_RWX_PLAIN": {"category": "Memory & JIT pool", "note": "Unset: a 32-bit window's anonymous RWX memory is plain read/write to the host once Wine Mono's libmono-2.0-x86.dll is mapped there (ml1279/ml1282). 1: in every 32-bit window. 0: never (stores go through the JIT pool's alias, and FEX's Mono bridge stays off)."},
@@ -3508,6 +3508,14 @@ OVERLAY.setdefault("env.MADEIRA_BIG_PICTURE_ROOM", {"category": "Memory & JIT po
     "note": "(big-picture-room) On. After a start that lost the memory space Steam's web page program needs, the next launch of Madeira holds it from the beginning, and a Big Picture start that cannot work stops with a message. 0: starts it anyway, as before.", "sources": ["app/Madeira/StikJITHelper.swift", "app/Madeira/JITAllocator.c"]})
 OVERLAY.setdefault("env.MADEIRA_EXE_WINDOW_END_PARENT_IN_WAIT", {"category": "Memory & JIT pool", "title": "Launcher that waits for its game hands over the fixed base", "kind": "bool", "default": "0",
     "note": "(exe-window-end-parent-wait) Off by default; on in the Yakuza Kiwami R list. 1: a launcher waiting with no time limit is woken to hand the fixed base over.", "sources": ["build/ntdll-unix/server_ios.c"]})
+OVERLAY.setdefault("env.MADEIRA_HEAP_CHECK", {"category": "Debugging / logs", "title": "Periodic host malloc zone validation", "kind": "bool", "default": "0",
+    "note": "Off by default to avoid locking and walking every host malloc zone every 2 s in the pool warmer. 1: re-enables malloc_zone_check(NULL) diagnostics.", "sources": ["build/ntdll-unix/virtual_ios.c"]})
+OVERLAY.setdefault("env.MADEIRA_IO_CENSUS", {"category": "Debugging / logs", "title": "Periodic desktop I/O and socket census", "kind": "bool", "default": "0",
+    "note": "Off by default to avoid full-FD, pipe, and socket kernel queries every 10 s in desktop sessions. 1: re-enables [io-stuck], [pipe-census], [sock-census], and message-queue dumps.", "sources": ["build/wineserver/fd_ios.c"]})
+OVERLAY.setdefault("env.DXMT_TASK_THREADS", {"category": "Direct3D 9/10/11 (DXMT)", "title": "DXMT task scheduler worker limit", "kind": "text", "default": "",
+    "note": "Overrides the maximum background task_scheduler worker threads (1..32). Default caps workers to 2 on <=4 cores or min(cores/2, 4) otherwise.", "sources": ["build/dxmt-patches/0115-ios-task-scheduler-qos-and-cap.patch"]})
+OVERLAY.setdefault("env.DXMT_TASKS_TIME_CRITICAL", {"category": "Direct3D 9/10/11 (DXMT)", "title": "DXMT task workers at time-critical QoS", "kind": "bool", "default": "0",
+    "note": "Off by default so background task_scheduler workers run at utility QoS instead of competing with frame-critical P-core threads. 1: restores THREAD_PRIORITY_TIME_CRITICAL.", "sources": ["build/dxmt-patches/0115-ios-task-scheduler-qos-and-cap.patch"]})
 OVERLAY.setdefault("env.DXMT_D3D9_DEC3N_FETCH", {"category": "Direct3D 9/10/11 (DXMT)", "title": "Direct3D 9 DEC3N and UDEC3 vertices", "kind": "bool", "default": "1",
     "note": "(d3d9-dec3n-fetch, dec3n-for-all) On by default. DEC3N and UDEC3 vertices are unpacked in the shader. 0: the old way, which ends the game at the first such shader.", "sources": ["dxmt/src/airconv/air_operations.cpp"]})
 OVERLAY.setdefault("env.DXMT_D9_VB_RANGE", {"category": "Direct3D 9/10/11 (DXMT)", "title": "Direct3D 9: upload only the vertex bytes a draw reads", "kind": "bool", "default": "0",

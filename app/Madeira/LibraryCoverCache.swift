@@ -68,11 +68,18 @@ final class LibraryCoverCache {
     nonisolated private static let folderMade: Void = { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }()
 
     private var releaseObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
         memory.totalCostLimit = Self.budget
         releaseObserver = NotificationCenter.default.addObserver(forName: LibraryGridArm.releaseMemory, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.releaseMemory() }
+        }
+        memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.dropIdle()
+                self?.releaseMemory()
+            }
         }
         Self.trimDiskInBackground()
     }

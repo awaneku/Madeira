@@ -1923,11 +1923,12 @@ void main_loop(void)
                    ios_srv_wake_coalesce ? "on" : "off");
             {
                 char dbb[16], fsb[16]; const char *db = ios_srv_switch( "MADEIRA_SRV_DOORBELL", dbb, sizeof(dbb) );  /* 0: read every client fd on every pass, as before */
-                const char *fs = ios_srv_switch( "MADEIRA_SRV_FULLSCAN_MS", fsb, sizeof(fsb) );  /* ms between reads of every client fd with the doorbell on (default 10) */
-                long ms = fs && *fs ? strtol( fs, NULL, 10 ) : 10;
+                const char *fs = ios_srv_switch( "MADEIRA_SRV_FULLSCAN_MS", fsb, sizeof(fsb) );  /* ms between reads of every client fd with the doorbell on (default 50, 10 without doorbell) */
+                long ms;
+                ios_doorbell = !(db && db[0] == '0' && !db[1]);
+                ms = fs && *fs ? strtol( fs, NULL, 10 ) : (ios_doorbell ? 50 : 10);
                 if (ms < 1) ms = 1;
                 if (ms > 1000) ms = 1000;
-                ios_doorbell = !(db && db[0] == '0' && !db[1]);
                 ios_fullscan_ns = (unsigned long long)ms * 1000000ull;
                 {
                     char pub[16]; const char *pu = ios_srv_switch( "MADEIRA_SRV_POLL_US", pub, sizeof(pub) );  /* us between socket polls and fd scans with the doorbell on (default 1000, 0 every pass) */
@@ -1986,8 +1987,10 @@ void main_loop(void)
                 static struct timespec qdump_last;
                 if (qdump_on < 0)
                 {
+                    char icb[16];
                     const char *d = getenv("MADEIRA_DESKTOP");
-                    qdump_on = (d && *d == '1');
+                    const char *ic = ios_srv_switch( "MADEIRA_IO_CENSUS", icb, sizeof(icb) );
+                    qdump_on = (d && *d == '1') && (ic && *ic && strcmp( ic, "0" ) != 0);
                 }
                 if (qdump_on)
                 {

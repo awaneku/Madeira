@@ -4429,10 +4429,9 @@ static NTSTATUS wgp_seek( void *args )
 static NTSTATUS wgp_create64( void *args )
 {
     const char *e = getenv( "MADEIRA_WG_64BIT" );
-    if (!(e && e[0] == '1'))
+    if (e && e[0] == '0')
     {
-        /* (log only) without this line a movie that is refused here leaves no trace */
-        mav_log( "failed: a 64-bit program wants to open a media file, but MADEIRA_WG_64BIT is not 1" );
+        mav_log( "failed: a 64-bit program wants to open a media file, but MADEIRA_WG_64BIT is 0" );
         return STATUS_NOT_IMPLEMENTED;
     }
     return wgp_create( args );

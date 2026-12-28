@@ -751,6 +751,9 @@ static volatile int ios_stale_va_seen_count = 0;
 static uint64_t ios_stale_va_queue[IOS_STALE_VA_QUEUE];
 static volatile int ios_stale_va_head = 0;   /* written by scanner */
 static volatile int ios_stale_va_tail = 0;   /* written by exc handler */
+#ifdef __APPLE__
+static semaphore_t ios_stale_va_sem = MACH_PORT_NULL;
+#endif
 
 static inline unsigned ios_stale_va_slot( uint64_t va )
 {
@@ -781,6 +784,9 @@ static void ios_stale_va_enqueue( uint64_t va )
                 }
                 ios_stale_va_queue[ios_stale_va_tail % IOS_STALE_VA_QUEUE] = va;
                 ios_stale_va_tail++;
+#ifdef __APPLE__
+                if (ios_stale_va_sem) semaphore_signal( ios_stale_va_sem );
+#endif
                 fprintf( stderr, "[stale-heal] 0x%llx crossed %d faults — queued for heal\n",
                          (unsigned long long)va, IOS_STALE_VA_HEAL_THRESHOLD );
             }
@@ -822,9 +828,22 @@ static void *ios_stale_va_scanner( void *arg )
     fprintf( stderr, "[stale-heal] table %d slots hashed, probe %d, LRU eviction (stale-heal-table)\n",
              IOS_STALE_VA_MAX, IOS_STALE_VA_PROBE );
     { extern void ios_eco_native_self( const char *who ); ios_eco_native_self( "wine-stale-heal" ); }   /* madeira-bcd eco-native */
+#ifdef __APPLE__
+    if (!ios_stale_va_sem)
+    {
+        semaphore_t sem = MACH_PORT_NULL;
+        if (semaphore_create( mach_task_self(), &sem, SYNC_POLICY_FIFO, 0 ) == KERN_SUCCESS)
+            ios_stale_va_sem = sem;
+    }
+#endif
     for (;;)
     {
+#ifdef __APPLE__
+        if (ios_stale_va_sem) semaphore_wait( ios_stale_va_sem );
+        else usleep( 100000 );
+#else
         usleep( 100000 );
+#endif
         while (ios_stale_va_head != ios_stale_va_tail)
         {
             uint64_t va = ios_stale_va_queue[ios_stale_va_head % IOS_STALE_VA_QUEUE];

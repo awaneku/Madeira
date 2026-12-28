@@ -42,6 +42,9 @@
  * This file is #included by winegstreamer_unixlib_ios.c after the Wine headers
  * and wg_parser_av_ios.c (which brings in wg_parser_backend_ios.h).
  */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define MADEIRA_WG_AVC_MAGIC 0x41564358  /* 'AVCX' */
 
@@ -482,7 +485,14 @@ static void avc_split( struct avc_transform *t, const BYTE *data, size_t size )
         if (!sc) { pos++; continue; }
         start = pos + sc;
         end = start;
-        while (end < size && !avc_start_code( data + end, size - end )) end++;
+        while (end < size)
+        {
+            const BYTE *z = memchr( data + end, 0, size - end );
+            if (!z) { end = size; break; }
+            end = (size_t)(z - data);
+            if (avc_start_code( data + end, size - end )) break;
+            end++;
+        }
         /* trailing zero bytes belong to the next start code (zero_byte) */
         pos = end;
         while (end > start && !data[end - 1]) end--;
@@ -556,25 +566,48 @@ static void avc_write_picture( const struct mav_vplanes *src, enum avc_pix pix, 
     switch (pix)
     {
     case AVC_PIX_NV12:
-        for (y = 0; y < h; y++) memcpy( dst + y * stride, src->y + y * src->y_stride, w );
-        for (y = 0; y < (h + 1) / 2; y++)
-            memcpy( dst + stride * height + y * stride, src->uv + y * src->uv_stride,
-                    ((w + 1) & ~1u) < stride ? ((w + 1) & ~1u) : stride );
+    {
+        UINT32 uv_w = ((w + 1) & ~1u) < stride ? ((w + 1) & ~1u) : stride;
+        UINT32 ch = (h + 1) / 2;
+        if (stride == src->y_stride && w == stride)
+            memcpy( dst, src->y, (size_t)stride * h );
+        else
+            for (y = 0; y < h; y++) memcpy( dst + y * stride, src->y + y * src->y_stride, w );
+        if (stride == src->uv_stride && uv_w == stride)
+            memcpy( dst + (size_t)stride * height, src->uv, (size_t)stride * ch );
+        else
+            for (y = 0; y < ch; y++)
+                memcpy( dst + (size_t)stride * height + y * stride, src->uv + y * src->uv_stride, uv_w );
         break;
+    }
     case AVC_PIX_I420:
     case AVC_PIX_YV12:
     {
         UINT32 cstride = (stride + 1) / 2;
-        BYTE *u = dst + stride * height, *v = u + cstride * h2;
+        UINT32 cw = (w + 1) / 2;
+        BYTE *u = dst + (size_t)stride * height, *v = u + (size_t)cstride * h2;
         if (pix == AVC_PIX_YV12) { BYTE *tmp = u; u = v; v = tmp; }
-        for (y = 0; y < h; y++) memcpy( dst + y * stride, src->y + y * src->y_stride, w );
+        if (stride == src->y_stride && w == stride)
+            memcpy( dst, src->y, (size_t)stride * h );
+        else
+            for (y = 0; y < h; y++) memcpy( dst + y * stride, src->y + y * src->y_stride, w );
         for (y = 0; y < (h + 1) / 2; y++)
         {
             const BYTE *s = src->uv + y * src->uv_stride;
-            for (x = 0; x < (w + 1) / 2; x++)
+            BYTE *du = u + y * cstride, *dv = v + y * cstride;
+            x = 0;
+#if defined(__aarch64__)
+            for (; x + 16 <= cw; x += 16)
             {
-                u[y * cstride + x] = s[2 * x];
-                v[y * cstride + x] = s[2 * x + 1];
+                uint8x16x2_t uv = vld2q_u8( s + 2 * x );
+                vst1q_u8( du + x, uv.val[0] );
+                vst1q_u8( dv + x, uv.val[1] );
+            }
+#endif
+            for (; x < cw; x++)
+            {
+                du[x] = s[2 * x];
+                dv[x] = s[2 * x + 1];
             }
         }
         break;
@@ -585,7 +618,17 @@ static void avc_write_picture( const struct mav_vplanes *src, enum avc_pix pix, 
             const BYTE *ys = src->y + y * src->y_stride;
             const BYTE *cs = src->uv + (y / 2) * src->uv_stride;
             BYTE *d = dst + y * stride;
-            for (x = 0; x + 1 < w; x += 2)
+            x = 0;
+#if defined(__aarch64__)
+            for (; x + 16 <= w; x += 16)
+            {
+                uint8x16_t yv = vld1q_u8( ys + x );
+                uint8x16_t cv = vld1q_u8( cs + x );
+                vst1q_u8( d + 2 * x, vzip1q_u8( yv, cv ) );
+                vst1q_u8( d + 2 * x + 16, vzip2q_u8( yv, cv ) );
+            }
+#endif
+            for (; x + 1 < w; x += 2)
             {
                 d[2 * x] = ys[x];
                 d[2 * x + 1] = cs[x];

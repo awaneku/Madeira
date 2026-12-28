@@ -4382,6 +4382,10 @@ static void ios_stuck_store_check( void )
                         ios_stuck_nslots == ML1288_SLOTS ? "" : " (MADEIRA_STUCK_SLOTS_BIG=0)" );
     }
     ios_vm_fault_stuck_check();
+    {
+        extern volatile int ios_swap_file_mappings_active;
+        if (!__atomic_load_n( &ios_swap_file_mappings_active, __ATOMIC_ACQUIRE )) return;
+    }
     if (task_threads( mach_task_self(), &tl, &tc ) != KERN_SUCCESS) return;
     for (k = 0; k < tc; k++)
     {

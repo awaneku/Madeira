@@ -128,3 +128,5 @@ patches onto it (or drop a patch the new pin already covers).
 0121 ow2-guest-view (guest-view protection and FCW hardware hint in the ARM64EC module; env.MADEIRA_VQ_GUEST_PROT; Madeira's own; source: fix ow2-guest-view/README.md)
 
 0122 ios-perf-untrap-coalesce-readfile-and-l1miss (fork overlay on FEX f4bdf5a5: queries 4 KB sub-pages of a 16 KB host page under one shared lock and coalesces equal-protection `NtProtectVirtualMemory` syscalls in `UntrapHostPage`; adds `InvalidationTracker::IntersectsRWX()` fast-reject before `ThreadCreationMutex`/`CodeInvalidationMutex` on `NtReadFile` / `BTCpuNotifyReadFile`; batches `IosL1Misses` via thread-local counter fetching every 256 misses; deduplicates `MarkGuestExecutableRange` per 16 KB host page in `CompileBlock`)
+
+0123 ios-sweep-gate-qos (fork overlay on FEX f4bdf5a5: temporarily boosts the sweeper thread priority to `THREAD_PRIORITY_HIGHEST` while `IosCodeBufferSweepGate` is raised in `CPUBackend.cpp` and restores it after lowering the gate, preventing JIT entry funnels from spin-burning behind a preempted sweeper)

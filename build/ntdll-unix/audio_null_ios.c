@@ -2571,8 +2571,14 @@ static NTSTATUS ios_get_position(void *args) {
         /* QueryPerformanceCounter counts on while the phone sleeps (ntdll/unix/sync.c monotonic_counter),
          * mach_absolute_time does not: after a night the two were hours apart until the phone was started again.
          * env.MADEIRA_AUDIO_QPC = 0: as before. */
-        const char *e = getenv("MADEIRA_AUDIO_QPC");
-        *p->qpctime = mach_to_ns(e && e[0] == '0' ? mach_absolute_time() : mach_continuous_time()) / 100;
+        static _Atomic int qpc_on = -1;
+        int use_qpc = atomic_load_explicit(&qpc_on, memory_order_relaxed);
+        if (use_qpc < 0) {
+            const char *e = getenv("MADEIRA_AUDIO_QPC");
+            use_qpc = !(e && e[0] == '0');
+            atomic_store_explicit(&qpc_on, use_qpc, memory_order_relaxed);
+        }
+        *p->qpctime = mach_to_ns(use_qpc ? mach_continuous_time() : mach_absolute_time()) / 100;
     }
     p->result = S_OK;
     return STATUS_SUCCESS;

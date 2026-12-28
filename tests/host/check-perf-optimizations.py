@@ -34,7 +34,7 @@ for label, rel, submod in (
 
 subprocess.run(["bash", "-n", str(ROOT / "build/dock-patches/apply.sh")], check=True)
 
-# 2. DXMT overlay 0114 (LF-only, key markers present).
+# 2. DXMT overlays 0114 & 0115 (LF-only, key markers present).
 p114_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0114-ios-local-keyed-mutex-and-encode-fastpaths.patch")
 for needle in (
     "KeyedMutex::createLocal",
@@ -48,7 +48,11 @@ for needle in (
 ):
     assert needle in p114_dxmt, f"dxmt patch 0114 missing {needle!r}"
 
-# 3. FEX overlay 0122 (LF-only, key markers present).
+p115_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0115-ios-task-scheduler-qos-and-cap.patch")
+for needle in ("DXMT_TASK_THREADS", "DXMT_TASKS_TIME_CRITICAL", "THREAD_PRIORITY_BELOW_NORMAL"):
+    assert needle in p115_dxmt, f"dxmt patch 0115 missing {needle!r}"
+
+# 3. FEX overlays 0122 & 0123 (LF-only, key markers present).
 p122_fex = check_lf_only(ROOT / "build/fex-patches/0122-ios-perf-untrap-coalesce-readfile-and-l1miss.patch")
 for needle in (
     "SubPages",
@@ -60,6 +64,10 @@ for needle in (
     "SeenHostPages[8]",
 ):
     assert needle in p122_fex, f"fex patch 0122 missing {needle!r}"
+
+p123_fex = check_lf_only(ROOT / "build/fex-patches/0123-ios-sweep-gate-qos.patch")
+for needle in ("GetThreadPriority", "SetThreadPriority", "Boosted"):
+    assert needle in p123_fex, f"fex patch 0123 missing {needle!r}"
 
 # 4. Apple Silicon CPU tuning flags in FEX and native runtime build scripts.
 assert "-DTUNE_CPU=apple-a12" in (ROOT / "build/fex-arm64ec/build.sh").read_text(encoding="utf-8")
@@ -76,18 +84,30 @@ wg_unix = (ROOT / "build/ntdll-unix/winegstreamer_unixlib_ios.c").read_text(enco
 for needle in ("vld2q_u8", "vst2q_u8", "vst4q_u8", "vtrn1_u8", "vst4_u8"):
     assert needle in wg_unix, f"winegstreamer_unixlib_ios.c missing {needle!r}"
 
+wg_avc = (ROOT / "build/ntdll-unix/wg_transform_avc_ios.c").read_text(encoding="utf-8")
+for needle in ("#include <arm_neon.h>", "memchr( data + end, 0, size - end )", "vld2q_u8", "vzip1q_u8", "vzip2q_u8"):
+    assert needle in wg_avc, f"wg_transform_avc_ios.c missing {needle!r}"
+
 # 6. ntdll-unix / wineserver / audio hot-path optimizations.
 sig = (ROOT / "build/ntdll-unix/signal_arm64_ios.c").read_text(encoding="utf-8")
 assert "if (madeira_diag_enabled && fault_addr)" in sig
 assert "if (madeira_diag_enabled)\n                        {\n                            enum { FC_SLOTS = 24 };" in sig
+assert "ios_stale_va_sem" in sig and "semaphore_wait( ios_stale_va_sem )" in sig
 
 virt = (ROOT / "build/ntdll-unix/virtual_ios.c").read_text(encoding="utf-8")
 assert "ios_anon_va_min" in virt and "ios_anon_va_max" in virt
 assert "ios_jit_anon_alias_may_intersect" in virt
 assert "__atomic_load_n( &madeira_diag_enabled, __ATOMIC_RELAXED )" in virt
+assert 'getenv( "MADEIRA_HEAP_CHECK" )' in virt
+assert "ios_swap_file_mappings_active" in virt
 
 srv = (ROOT / "build/ntdll-unix/server_ios.c").read_text(encoding="utf-8")
 assert "ios_jit_anon_alias_may_intersect( dst, size )" in srv
+assert "ios_swap_file_mappings_active" in srv
+
+fd_ios = (ROOT / "build/wineserver/fd_ios.c").read_text(encoding="utf-8")
+assert 'ios_doorbell ? 50 : 10' in fd_ios
+assert 'ios_srv_switch( "MADEIRA_IO_CENSUS"' in fd_ios
 
 req = (ROOT / "build/wineserver/request_ios.c").read_text(encoding="utf-8")
 assert 'getenv( "MADEIRA_REQ_CENSUS" )' in req
@@ -96,8 +116,13 @@ aud = (ROOT / "build/ntdll-unix/audio_null_ios.c").read_text(encoding="utf-8")
 assert 'getenv("MADEIRA_AUDIO_DIAG")' in aud
 assert "s->sample_rate == dev_rate && need > 0" in aud
 assert "nan_guard" in aud and "s->sample_bits == 32" in aud
+assert "static _Atomic int qpc_on = -1;" in aud
 
-# 7. madeira-d3d12 warm cache & mmap pack scan.
+# 7. madeira-d3d12 warm cache, mmap pack scan, TTAS spinlocks, and subjob freelist.
+d3d = (ROOT / "madeira-d3d12/src/pe/madeira_d3d12.c").read_text(encoding="utf-8")
+assert "mad_subjob_alloc(" in d3d and "mad_subjob_free(" in d3d
+assert "g_cbmeta_lock || InterlockedCompareExchange(&g_cbmeta_lock, 1, 0)" in d3d
+assert "g_perf_lock || InterlockedCompareExchange(&g_perf_lock, 1, 0)" in d3d
 ir = (ROOT / "madeira-d3d12/src/unix/madeira_ir_unix.mm").read_text(encoding="utf-8")
 assert ir.index("int hit = mad_sc_load(key, a, out_ranges);") < ir.index("if (SM50Initialize(bc, bclen, &shader, &refl, &err) != 0)")
 assert "mad_air_cb_bind(" in ir and "mad_air_arg_bind(" in ir and '"ps-pair-types"' in ir
@@ -111,6 +136,8 @@ assert "_Atomic int mbg_inactive;" in mbg
 assert "atomic_load_explicit(&mbg_inactive, memory_order_acquire)" in mbg
 assert "atomic_store_explicit(&mbg_inactive, inactive, memory_order_release)" in mbg
 assert "while (mbg_inactive) pthread_cond_wait(&mbg_cond, &mbg_lock);" in mbg
+assert "pthread_mutex_lock(&mbg_lock);" not in mbg[mbg.index("static int mbg_inactive_now"):mbg.index("static int mbg_caller_is_renderbox")]
+assert "if (pthread_main_np() == 0) mbg_wait();" in mbg
 
 winios = (ROOT / "app/Madeira/Winios/Winios.m").read_text(encoding="utf-8")
 assert 'getenv("MADEIRA_INPUT_LOG")' in winios
@@ -135,6 +162,13 @@ assert "private let fileLock = NSLock()" in log_store
 assert "private var stderrMatchesFile = false" in log_store
 assert "entries = updated" in log_store
 assert "LogRuns.initialHeader()" in log_store
+assert "malloc_zone_pressure_relief(nil, 0)" in log_store
+
+covers = (ROOT / "app/Madeira/LibraryCoverCache.swift").read_text(encoding="utf-8")
+assert "UIApplication.didReceiveMemoryWarningNotification" in covers
+
+fps_ov = (ROOT / "app/Madeira/FPSOverlay.swift").read_text(encoding="utf-8")
+assert "guard visible else {" in fps_ov and "appInBackground" in fps_ov
 
 lib = (ROOT / "app/Madeira/Library.swift").read_text(encoding="utf-8")
 assert "var orangeSpikes = Path(), redSpikes = Path()" in lib
@@ -142,4 +176,4 @@ assert 'model.overlayFields.contains("RAM")' in lib
 assert "now.reserveCapacity(Int(count))" in lib
 assert 'UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")' in lib
 
-print("PASS: stack-safe apply.sh, DXMT 0114, FEX 0122, apple-a12 tuning, ntdll/wineserver/audio, madeira-d3d12, and app optimizations verified.")
+print("PASS: stack-safe apply.sh, DXMT 0114+0115, FEX 0122+0123, apple-a12 tuning, ntdll/wineserver/audio, AVC NEON, madeira-d3d12, and app optimizations verified.")

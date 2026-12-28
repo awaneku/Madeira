@@ -1051,6 +1051,14 @@ final class HardwareInput: ObservableObject {
     private var rawButtonTraceCount = 0
     private var lastButtonSampleLog: CFTimeInterval = 0
     private let motionLock = NSLock()
+    private let tuningLock = NSLock()
+    private var cachedTuning = MouseTuning.current
+    var currentTuning: MouseTuning {
+        tuningLock.lock()
+        let t = cachedTuning
+        tuningLock.unlock()
+        return t
+    }
     private var carry = MotionCarry()
     private var wheel = WheelAccumulator()
     private var scrollSeq: UInt64 = 0
@@ -1127,6 +1135,13 @@ final class HardwareInput: ObservableObject {
         PadStickMouse.shared.start()
 
         let nc = NotificationCenter.default
+        nc.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let fresh = MouseTuning.current
+            self.tuningLock.lock()
+            self.cachedTuning = fresh
+            self.tuningLock.unlock()
+        }
         nc.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] n in
             self?.attachKeyboard(n.object as? GCKeyboard)
         }
@@ -1715,8 +1730,7 @@ final class HardwareInput: ObservableObject {
     /// the GCMouse handler and the UIKit fallback so both use the same gain
     /// and the same carry. Callable from either queue.
     private func postMotion(_ dx: Double, _ dy: Double) {
-        // One aligned Double read of a value only the slider writes.
-        let tuning = MouseTuning.current
+        let tuning = currentTuning
         let gain = InputSettings.shared.sensMouse * tuning.speed
         motionLock.lock()
         let d = carry.add(dx, dy * tuning.yFactor, gain: gain)
@@ -1876,7 +1890,7 @@ final class HardwareInput: ObservableObject {
     }
 
     private func syncButtons() {
-        let tuning = MouseTuning.current
+        let tuning = currentTuning
         let edges = buttonsPosted.update(Set(gameButtons.map { tuning.swapped($0) }))
         for b in edges.up { let e = b.event(down: false); SessionInput.pointer(0, 0, e.flags, e.data) }
         if !edges.down.isEmpty { postCommandForClick() }   // (hunt-command-click)
@@ -3096,7 +3110,7 @@ final class PadStickMouse: ObservableObject {
         // Keyboard-and-mouse controller mode (PadKeyboardMouse) owns the stick:
         // moving the mouse here as well would double it.
         guard let p = profile, HardwareInput.shared.baseFocused, !GamepadInput.shared.keyboardMouseOn else { return }
-        let tuning = MouseTuning.current
+        let tuning = HardwareInput.shared.currentTuning
         let f = StickVelocity.frame(x: Double(p.rightThumbstick.xAxis.value),
                                     y: Double(p.rightThumbstick.yAxis.value),
                                     gain: InputSettings.shared.sensRel * tuning.stickSpeed,

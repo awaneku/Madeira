@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Darwin.C.malloc
 
 /// (launch-logs) What Madeira does at its start with the log of the session before: summarize it, look for a fix, and
 /// make the zips the team gets. None of it is needed to show the library, and iOS ends an app whose first screen takes
@@ -170,6 +171,23 @@ final class LogStore: ObservableObject {
                     let finished = task; task = .invalid
                     UIApplication.shared.endBackgroundTask(finished)
                 }
+            }
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.stateLock.lock()
+            let suppressed = self.displaySuppressed
+            if suppressed {
+                self.sigToIndex.removeAll()
+                self.pendingNew.removeAll()
+                self.pendingUpdates.removeAll()
+            }
+            self.stateLock.unlock()
+            if suppressed {
+                self.entries.removeAll()
+                malloc_zone_pressure_relief(nil, 0)
             }
         }
 

@@ -641,11 +641,6 @@ final class GamepadInput: @unchecked Sendable {
         })
         refreshControllers()
         setActive(UIApplication.shared.applicationState == .active)
-        if Self.profileCheck {
-            profileTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshControllers() }
-            }
-        }
     }
 
     /// Slot i reads `profile`; its changes sample at once (queue-owned).
@@ -688,6 +683,16 @@ final class GamepadInput: @unchecked Sendable {
             guard let profile = controller.extendedGamepad else { return nil }
             controller.handlerQueue = queue
             return (controller, profile)
+        }
+        if Self.profileCheck {
+            if live.isEmpty {
+                profileTimer?.invalidate()
+                profileTimer = nil
+            } else if profileTimer == nil {
+                profileTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshControllers() }
+                }
+            }
         }
         queue.async { [self] in
             let now = DispatchTime.now().uptimeNanoseconds
