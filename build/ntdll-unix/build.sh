@@ -31,6 +31,13 @@ if printf '#include <sys/resource.h>\nvoid probe(struct rusage_info_v6 *r) { (vo
 
 fi
 
+CPU_FLAGS=()
+if printf 'int x;\n' | \
+    xcrun -sdk iphoneos clang -arch arm64 -mcpu=apple-a12 -isysroot "$SDK" \
+        -miphoneos-version-min=17.0 -Werror -x c -fsyntax-only - >/dev/null 2>&1; then
+    CPU_FLAGS=(-mcpu=apple-a12)
+fi
+
 SUCCEEDED=0
 FAILED=0
 FAILED_FILES=""
@@ -42,7 +49,7 @@ compile_one() {
     echo -n "  $name... "
 
     if xcrun -sdk iphoneos clang \
-        -arch arm64 -mcpu=apple-a12 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+        -arch arm64 "${CPU_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=17.0 \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         "${VULKAN_FLAGS[@]}" \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -83,7 +90,7 @@ compile_unixlib() {
     shift 3
     echo -n "  $name... "
     if xcrun -sdk iphoneos clang \
-        -arch arm64 -mcpu=apple-a12 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+        -arch arm64 "${CPU_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=17.0 \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         "${VULKAN_FLAGS[@]}" \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -286,7 +293,7 @@ compile_unixlib "$BUILD_DIR/winegstreamer_unixlib_ios.c" "winegstreamer_unixlib"
 # (app/Madeira.xcodeproj, Frameworks phase) next to the FFmpeg archives.
 echo -n "  wg_parser_apple_ios... "
 if xcrun -sdk iphoneos clang \
-    -arch arm64 -mcpu=apple-a12 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    -arch arm64 "${CPU_FLAGS[@]}" -isysroot "$SDK" -miphoneos-version-min=17.0 \
     -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Werror=implicit-function-declaration \
     -c "$BUILD_DIR/wg_parser_apple_ios.c" -o "$OBJ_DIR/wg_parser_apple_ios.o" 2>"$OBJ_DIR/wg_parser_apple_ios.err"; then
     echo "OK"

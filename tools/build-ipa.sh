@@ -16,13 +16,14 @@ command -v python3 >/dev/null || die "python3 is required (ships with Xcode comm
 
 log "Installing build dependencies"
 if [[ "$(uname -m)" != "x86_64" ]]; then
-  brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
+  brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm protobuf
   export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 else
   need_brew=()
   command -v autoconf >/dev/null || need_brew+=(autoconf)
   brew list libtool >/dev/null 2>&1 || need_brew+=(libtool)
   [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ] || need_brew+=(bison)
+  command -v protoc >/dev/null || need_brew+=(protobuf)
   if [ ${#need_brew[@]} -gt 0 ]; then
     brew install "${need_brew[@]}"
   fi

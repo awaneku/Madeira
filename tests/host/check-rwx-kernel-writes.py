@@ -128,6 +128,15 @@ static kern_return_t fake_mach_vm_region( fake_task_t t, mach_vm_address_t *a, m
 /* ---- stubs for the reply path */
 static struct { int reply_fd; } thread_data;
 #define ntdll_get_thread_data() (&thread_data)
+#define get_thread_data() (&thread_data)
+static int ios_buffer_write_watched( const void *addr, size_t size ) { (void)addr; (void)size; return 0; }
+static int ios_swap_late_kw_begin( const void *addr, size_t size ) { (void)addr; (void)size; return -1; }
+static void ios_swap_late_kw_end( int slot ) { (void)slot; }
+static void ios_wineserver_ring( unsigned int tid ) { (void)tid; }
+static BOOL ios_srv_more_rings( void ) { return 0; }
+static unsigned int HandleToULong( void *h ) { return (unsigned int)(uintptr_t)h; }
+static struct { struct { void *UniqueThread; } ClientId; } fake_teb;
+#define NtCurrentTeb() (&fake_teb)
 static jmp_buf fatal_jmp;
 static int fatal_armed, fatal_errno;
 static void __attribute__((noreturn)) server_protocol_perror( const char *err )
@@ -147,6 +156,7 @@ static void __attribute__((noreturn)) abort_thread( int status )
 /* ---- stubs for the alias table and virtual_locked_* */
 void *ios_jit_rx_base_global, *ios_jit_rw_base_global;
 size_t ios_jit_pool_size_global;
+static int ios_jit_rx_in_pool( uintptr_t a ) { uintptr_t rx = (uintptr_t)ios_jit_rx_base_global; return rx && a >= rx && a - rx < ios_jit_pool_size_global; }
 static pthread_mutex_t ios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static int notes, mono_retired;
 static uint64_t last_mono_retired;
@@ -159,7 +169,6 @@ static NTSTATUS check_write_access( void *addr, size_t size, BOOL *ww ) { (void)
 static void update_write_watches( void *addr, size_t size, size_t accessed ) { (void)addr; (void)size; (void)accessed; }
 '''
 code += upto(virtual, '#define IOS_JIT_MAX_ANON_ALIASES', 'static volatile int ios_jit_anon_alias_tombstones = 0;')
-code += 'static uintptr_t ios_anon_va_min = ~(uintptr_t)0;\nstatic uintptr_t ios_anon_va_max = 0;\n'
 code += function(virtual, 'int ios_jit_anon_alias_may_intersect(uintptr_t start, size_t size)\n{')
 code += function(virtual, 'uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)\n{')
 code += function(virtual, 'int ios_jit_anon_alias_find_cover(void *user_va, size_t size, void **rw_out, void **rx_out)\n{')

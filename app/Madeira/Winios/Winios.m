@@ -3228,3 +3228,16 @@ unsigned winios_swapchain_slot_generation(int index) {
 void winios_window_lineage(HWND hwnd, HWND root, int depth) {
     (void)hwnd; (void)root; (void)depth;
 }
+
+#import <objc/message.h>
+
+id madeira_register_external_scene_accessory(UIViewController *vc, UISceneConfiguration *cfg) {
+    if (!vc || !cfg) return nil;
+    Class cls = NSClassFromString(@"UISceneAccessory");
+    SEL makeSel = NSSelectorFromString(@"externalNonInteractiveWithSceneConfiguration:");
+    SEL regSel = NSSelectorFromString(@"registerSceneAccessory:");
+    if (!cls || ![cls respondsToSelector:makeSel] || ![vc respondsToSelector:regSel]) return nil;
+    id acc = ((id (*)(id, SEL, id))objc_msgSend)(cls, makeSel, cfg);
+    if (!acc) return nil;
+    return ((id (*)(id, SEL, id))objc_msgSend)(vc, regSel, acc);
+}

@@ -1216,7 +1216,7 @@ enum StikJITHelper {
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
         // Wine Linux (ObeliskLinux.swift) maps the pool as one arena: never split it.
-        let splitSet = contiguousOnly ? "0" : (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "1")
+        let splitSet = contiguousOnly ? "0" : (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if contiguousOnly { LogStore.shared.log("[pool-split] Wine Linux session: one contiguous region, no split") }
         // [pool-split-auto] Test 18 reports: ~90 of 120 shrunk pools came from games with no

@@ -164,6 +164,7 @@ out = run('alias', r'''#include <stdio.h>
 struct ios_jit_anon_alias{uintptr_t user_va,user_va_end,jit_rw_alias,jit_rx_alias;};
 #define IOS_JIT_MAX_ANON_ALIASES 16
 static struct ios_jit_anon_alias ios_jit_anon_aliases[16];
+static uintptr_t ios_anon_va_min = 0, ios_anon_va_max = ~(uintptr_t)0;
 static int ios_jit_anon_alias_count,ios_jit_anon_alias_live,ios_jit_anon_alias_hiwater,ios_jit_anon_alias_tombstones;
 static pthread_mutex_t ios_pool_lock=PTHREAD_MUTEX_INITIALIZER;
 #define PP_FIX_ON(x) 1

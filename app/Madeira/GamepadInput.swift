@@ -805,12 +805,12 @@ final class GamepadInput: @unchecked Sendable {
             lastPublishedConnected[i] = true
             lastPublishedState[i] = s
             var copy = s
-            winios_gamepad_set_state(Int32(i), &copy)
+            publish(Int32(i), &copy)
         } else {
             if lastPublishedValid[i], !lastPublishedConnected[i] { return }
             lastPublishedValid[i] = true
             lastPublishedConnected[i] = false
-            winios_gamepad_set_state(Int32(i), nil)
+            publish(Int32(i), nil)
         }
     }
     // XInput leaves dead zones to the game. Preserve the complete signed range.
@@ -829,6 +829,7 @@ final class GamepadInput: @unchecked Sendable {
         queue.async { [self] in
             if output == nil, let old = linuxOutput { for i in 0..<4 { old(Int32(i), nil) } }
             linuxOutput = output
+            lastPublishedValid = [false, false, false, false]
             if output != nil { hidActive = false; hidKeepsXInput = false }
             sample()
         }
@@ -886,6 +887,11 @@ final class GamepadInput: @unchecked Sendable {
                 if pad.buttonB.isPressed { state.buttons |= 0x2000 }
                 if pad.buttonX.isPressed { state.buttons |= 0x4000 }
                 if pad.buttonY.isPressed { state.buttons |= 0x8000 }
+                // nintendo-position: Apple names a Nintendo pad's face buttons by their
+                // label (buttonA = the right "A"), Windows games expect XInput A at the
+                // bottom. Swap A/B and X/Y for the game; Madeira's menus keep labels.
+                let labelButtons = state.buttons
+                if Self.nintendoPosition(pad.controller) { state.buttons = Self.swapFaceButtons(state.buttons) }
                 state.left_trigger = Self.trigger(pad.leftTrigger.value)
                 state.right_trigger = Self.trigger(pad.rightTrigger.value)
                 state.lx = Self.axis(pad.leftThumbstick.xAxis.value)

@@ -226,6 +226,9 @@ static __attribute__((noreturn)) void abort_thread( int status ) { (void)status;
 static __attribute__((noreturn)) void server_protocol_perror( const char *err ) { perror( err ); exit( 1 ); }
 /* a reply into JIT-pool memory: check-rwx-kernel-writes.py */
 #define IOS_REPLY_PAGE 0x1000
+static void *ios_jit_rx_base_global;
+static size_t ios_jit_pool_size_global;
+static int ios_jit_anon_alias_may_intersect( uintptr_t start, size_t size ) { (void)start; (void)size; return 0; }
 static uintptr_t ios_reply_rw_alias( uintptr_t addr ) { (void)addr; return 0; }
 static BOOL ios_read_reply_paged( uintptr_t dst, size_t size, BOOL *fault ) { (void)dst; (void)size; (void)fault; exit( 1 ); }
 

@@ -1,0 +1,182 @@
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 11132384..361c7591 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -170,11 +170,19 @@ public:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
++          auto &vbs = state_.InputAssembler.VertexBuffers;
++          for (size_t i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
++            if (vbs.test_bound(i) && vbs.at(i).Buffer.ptr() == pResource)
++              vbs.set_dirty(i);
++          }
+         }
+         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+           for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
++            auto &cbs = stage.ConstantBuffers;
++            for (size_t i = 0; i < 14; i++) {
++              if (cbs.test_bound(i) && cbs.at(i).Buffer.ptr() == pResource)
++                cbs.set_dirty(i);
++            }
+           }
+         }
+         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 2007855e..c71a9d5b 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -217,11 +217,19 @@ public:
+           (cb ? g_draw_cost.cb_map_bytes : g_draw_cost.buf_map_bytes).fetch_add(buffer_length, std::memory_order_relaxed);
+         }
+         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
++          auto &vbs = state_.InputAssembler.VertexBuffers;
++          for (size_t i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
++            if (vbs.test_bound(i) && vbs.at(i).Buffer.ptr() == pResource)
++              vbs.set_dirty(i);
++          }
+         }
+         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+           for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
++            auto &cbs = stage.ConstantBuffers;
++            for (size_t i = 0; i < 14; i++) {
++              if (cbs.test_bound(i) && cbs.at(i).Buffer.ptr() == pResource)
++                cbs.set_dirty(i);
++            }
+           }
+         }
+         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+@@ -629,7 +637,10 @@ public:
+     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+       event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+       query_target_seq = event_query->TargetChunkSeqId();
+-      switch (event_query->CheckEventState(cmd_queue.SignaledEventSeqId())) {
++      auto ev_state = event_query->CheckEventState(cmd_queue.CachedSignaledEventSeqId());
++      if (ev_state != EventState::Signaled && ev_state != EventState::Invalid)
++        ev_state = event_query->CheckEventState(cmd_queue.SignaledEventSeqId());
++      switch (ev_state) {
+       case EventState::Pending:
+         break;
+       case EventState::Stall:
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 4cc1d920..6390ea07 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1271,6 +1271,7 @@ public:
+       text[22] = 'S';
+     }
+     hud.printLine(text);
++#ifdef DXMT_DEBUG
+     hud.printLine(std::format(
+         "Commit: {:2} -{:4.1f} -{:4.1f}", std::min(frame.command_buffer_count, 99u),
+         std::min(average.commit_interval.count() / 1000000.0, 99.9),
+@@ -1292,6 +1293,7 @@ public:
+         std::min(frame.render_pass_optimized, 999u),
+         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
+     ));
++#endif
+ 
+     /* iOS-Madeira 2026-07-03: dump the same frame statistics to the log every
+      * 64 frames — the HUD is invisible without MTL_HUD_ENABLED, and these
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 6baac456..2aed3898 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -922,7 +922,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       static bool said = false;
+       if (!said) { said = true; ERR("DeviceTexture: no mach port for a shared texture; ", local_share ? "[local-share-nomach] sharing it within the process" : "continuing unshared"); }
+       initialize(std::move(allocation));
+-      auto *tex = ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice));
++      Rc<KeyedMutex> local_mutex = {};
++      if (local_share && (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
++        local_mutex = KeyedMutex::createLocal(pDevice->GetMTLDevice());
++      auto *tex = local_mutex
++                      ? ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(local_mutex), pDevice))
++                      : ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice));
+       tex->SetMipBias(mip_bias);
+       if (local_share && !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+         tex->ShareLocally();
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index cb03ffc7..c28ccc73 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -238,9 +238,15 @@ CommandQueue::WaitForFinishThread() {
+         MarkDeviceError();
+       }
+     }
+-    if (auto logs = chunk.attached_cmdbuf.logs()) {
+-      for (auto &log : logs.elements()) {
+-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
++    static const bool cmdbuf_logs_enabled = [] {
++      auto v = env::getEnvVar("MTL_SHADER_VALIDATION");
++      return !v.empty() && v != "0";
++    }();
++    if (device_error || cmdbuf_logs_enabled) {
++      if (auto logs = chunk.attached_cmdbuf.logs()) {
++        for (auto &log : logs.elements()) {
++          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
++        }
+       }
+     }
+ 
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 904dd7da..7c6d5668 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -268,6 +268,7 @@ public:
+   ArgumentEncodingContext argument_encoding_ctx;
+   WMT::Reference<WMT::SharedEvent> event;
+   std::uint64_t current_event_seq_id = 0;
++  std::atomic<uint64_t> cached_signaled_event_seq_ = 0;
+   FrameStatisticsContainer statistics;
+   ResourceInitializer initializer;
+   CounterPool counter_pool;
+@@ -314,7 +315,16 @@ public:
+ 
+   uint64_t
+   SignaledEventSeqId() {
+-    return event.signaledValue();
++    uint64_t v = event.signaledValue();
++    uint64_t prev = cached_signaled_event_seq_.load(std::memory_order_relaxed);
++    while (v > prev && !cached_signaled_event_seq_.compare_exchange_weak(
++                           prev, v, std::memory_order_release, std::memory_order_relaxed)) {}
++    return v;
++  };
++
++  uint64_t
++  CachedSignaledEventSeqId() const {
++    return cached_signaled_event_seq_.load(std::memory_order_acquire);
+   };
+ 
+   obj_handle_t GetSharedEventListener() {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 16a79df1..329d9e4e 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -987,7 +987,9 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+       auto &cbuf = cbuf_[slot];
+       if (!cbuf.buffer.ptr()) {
+         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
++        DXMT_RESOURCE_RESIDENCY req = GetResidencyMask<kind>(stage, true, false);
++        if (CheckResourceResidency(dummy_cbuffer_residency_, currentEncoder()->id, req))
++          makeResident<stage, kind>(dummy_cbuffer_, req);
+         continue;
+       }
+       auto argbuf = cbuf.buffer;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index d06afd83..afaf2a1f 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -1063,6 +1063,7 @@ private:
+   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
+   void *dummy_cbuffer_host_;
+   WMTBufferInfo dummy_cbuffer_info_ = {};
++  DXMT_RESOURCE_RESIDENCY_STATE dummy_cbuffer_residency_;
+ 
+   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
+   EncoderData *encoder_last = &encoder_head;

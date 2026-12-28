@@ -3117,6 +3117,9 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
 
     params->transform = 0;
 
+    if (avc_wants( params )) return avc_transform_create( params );
+    if (wmv_wants( params )) return wmv_create( params );
+
     if (IsEqualGUID( &params->input_type.major, &madeira_MFMediaType_Video ) &&
         IsEqualGUID( &params->output_type.major, &madeira_MFMediaType_Video ))
     {
@@ -3297,9 +3300,12 @@ fail:
 
 static NTSTATUS transform_destroy( wg_transform_t handle )
 {
+    struct avc_transform *avc = avc_get( handle );
     UINT32 magic = transform_magic( handle );
     struct wma_transform *transform;
 
+    if (avc) return avc_transform_destroy( avc );
+    if (get_wmv_transform( handle )) return wmv_destroy( handle );
     if (magic == MADEIRA_WG_VPROC_MAGIC) return vproc_destroy( (struct vproc_transform *)(UINT_PTR)handle );
     if (magic == MADEIRA_WG_RESAMP_MAGIC) return resamp_destroy( (struct pcm_resamp_transform *)(UINT_PTR)handle );
 
@@ -3339,11 +3345,14 @@ static NTSTATUS transform_destroy( wg_transform_t handle )
 static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sample,
                                      const void *data, HRESULT *result )
 {
+    struct avc_transform *avc = avc_get( handle );
     UINT32 magic = transform_magic( handle );
     struct wma_transform *transform;
     NTSTATUS status;
 
     if (!sample) return STATUS_INVALID_HANDLE;
+    if (avc) return avc_transform_push( avc, sample, data, result );
+    if (get_wmv_transform( handle )) return wmv_push_data( handle, sample, data, result );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
         return vproc_push_data( (struct vproc_transform *)(UINT_PTR)handle, sample, data, result );
     if (magic == MADEIRA_WG_RESAMP_MAGIC)
@@ -3418,11 +3427,14 @@ static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sa
 static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sample,
                                      void *data, HRESULT *result )
 {
+    struct avc_transform *avc = avc_get( handle );
     UINT32 magic = transform_magic( handle );
     struct wma_transform *transform;
     size_t avail, copy, frames;
 
     if (!sample) return STATUS_INVALID_HANDLE;
+    if (avc) return avc_transform_read( avc, sample, data, result );
+    if (get_wmv_transform( handle )) return wmv_read_data( handle, sample, data, result );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
         return vproc_read_data( (struct vproc_transform *)(UINT_PTR)handle, sample, data, result );
     if (magic == MADEIRA_WG_RESAMP_MAGIC)
@@ -3492,10 +3504,13 @@ static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sa
  */
 static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_media_type *type )
 {
+    struct avc_transform *avc = avc_get( handle );
     UINT32 magic = transform_magic( handle );
     struct wma_transform *transform;
     UINT32 size;
 
+    if (avc) return avc_transform_get_output_type( avc, type );
+    if (get_wmv_transform( handle )) return wmv_get_output_type( handle, type );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
         return vproc_get_output_type( (struct vproc_transform *)(UINT_PTR)handle, type );
     if (magic == MADEIRA_WG_RESAMP_MAGIC)
@@ -3532,6 +3547,8 @@ static NTSTATUS transform_set_output_type( wg_transform_t handle, const struct w
     BYTE *copy;
     UINT tag;
 
+    if (avc_get( handle )) return avc_transform_set_output_type( avc_get( handle ), type );
+    if (get_wmv_transform( handle )) return wmv_set_output_type( handle, type );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
         return vproc_set_output_type( (struct vproc_transform *)(UINT_PTR)handle, type );
     if (magic == MADEIRA_WG_RESAMP_MAGIC)
@@ -3644,6 +3661,10 @@ static NTSTATUS wma_transform_get_status( void *args )
     UINT32 magic = transform_magic( params->transform );
     struct wma_transform *transform;
 
+    if (avc_get( params->transform ))
+        return avc_transform_get_status( avc_get( params->transform ), &params->accepts_input );
+    if (get_wmv_transform( params->transform ))
+        return wmv_get_status( params->transform, &params->accepts_input );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
     {
         struct vproc_transform *t = (struct vproc_transform *)(UINT_PTR)params->transform;
@@ -3676,6 +3697,8 @@ static NTSTATUS wma_transform_drain( void *args )
     struct wma_transform *transform;
     NTSTATUS status;
 
+    if (avc_get( *(wg_transform_t *)args )) return avc_transform_drain( avc_get( *(wg_transform_t *)args ) );
+    if (get_wmv_transform( *(wg_transform_t *)args )) return wmv_drain( *(wg_transform_t *)args );
     if (magic == MADEIRA_WG_VPROC_MAGIC) return STATUS_SUCCESS;
     if (magic == MADEIRA_WG_RESAMP_MAGIC) return resamp_drain( (struct pcm_resamp_transform *)(UINT_PTR)handle );
 
@@ -3711,6 +3734,8 @@ static NTSTATUS wma_transform_flush( void *args )
     UINT32 magic = transform_magic( handle );
     struct wma_transform *transform;
 
+    if (avc_get( *(wg_transform_t *)args )) return avc_transform_flush( avc_get( *(wg_transform_t *)args ) );
+    if (get_wmv_transform( *(wg_transform_t *)args )) return wmv_flush( *(wg_transform_t *)args );
     if (magic == MADEIRA_WG_VPROC_MAGIC)
     {
         struct vproc_transform *t = (struct vproc_transform *)(UINT_PTR)handle;
@@ -4398,13 +4423,18 @@ static NTSTATUS wgp_seek( void *args )
     return wgp_status( mav_seek( parser->core, index, set_start, params->start_pos, set_stop, params->stop_pos ) );
 }
 
-/* A 64-bit (ARM64EC) caller gets this table by default for both WMA/MFT
- * transforms and wg_parser (Media Foundation MP4/MOV); MADEIRA_WG_64BIT=0
- * disables it (virtual_ios.c also checks MADEIRA_WG_64BIT=0). */
+/* A 64-bit (ARM64EC) caller has this table by default for the WMA decoder
+ * (virtual_ios.c, ios_wg_64bit_enabled); its parser is refused as before
+ * unless MADEIRA_WG_64BIT=1. */
 static NTSTATUS wgp_create64( void *args )
 {
     const char *e = getenv( "MADEIRA_WG_64BIT" );
-    if (e && e[0] == '0') return STATUS_NOT_IMPLEMENTED;
+    if (!(e && e[0] == '1'))
+    {
+        /* (log only) without this line a movie that is refused here leaves no trace */
+        mav_log( "failed: a 64-bit program wants to open a media file, but MADEIRA_WG_64BIT is not 1" );
+        return STATUS_NOT_IMPLEMENTED;
+    }
     return wgp_create( args );
 }
 

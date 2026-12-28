@@ -13,7 +13,7 @@ set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$R/madeira-dock"
 # The pinned Madeira Dock commit already holds every patch in this folder (its .madeira-patches file says so).
-if [ "${1:-}" != --revert ] && [ -f "$S/.madeira-patches" ]; then echo "dock-patches: in the pinned commit"; exit 0; fi
+if [ -f "$S/.madeira-patches" ]; then echo "dock-patches: in the pinned commit"; exit 0; fi
 shopt -s nullglob
 patches=("$R"/build/dock-patches/*.patch)
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).
@@ -28,51 +28,17 @@ if [ "${1:-}" = --revert ]; then
     done
     exit 0
 fi
-touched=()
-while IFS= read -r f; do
-    [ -n "$f" ] && touched+=("$f")
-done < <(git apply --numstat "${patches[@]}" | awk -F'\t' 'NF >= 3 { print $3 }' | sort -u)
-if [ ${#touched[@]} -gt 0 ]; then
-    if [ -z "$(git -C "$S" status --porcelain -- "${touched[@]}")" ]; then
-        for p in "${patches[@]}"; do
-            git -C "$S" apply "$p"
-            echo "dock-patches: applied $(basename "$p")"
-        done
-        exit 0
-    fi
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-    git -C "$tmp" init -q
-    for f in "${touched[@]}"; do
-        if git -C "$S" cat-file -e "HEAD:$f" 2>/dev/null; then
-            mkdir -p "$tmp/$(dirname "$f")"
-            git -C "$S" show "HEAD:$f" > "$tmp/$f"
-        fi
-    done
-    stack_ok=1
-    for p in "${patches[@]}"; do
-        if ! git -C "$tmp" apply "$p" 2>/dev/null; then
-            stack_ok=0
-            break
-        fi
-    done
-    if [ "$stack_ok" = 1 ]; then
-        for f in "${touched[@]}"; do
-            if [ -e "$tmp/$f" ] && [ -e "$S/$f" ]; then
-                cmp -s "$tmp/$f" "$S/$f" || { stack_ok=0; break; }
-            elif [ -e "$tmp/$f" ] || [ -e "$S/$f" ]; then
-                stack_ok=0
-                break
-            fi
-        done
-    fi
-    if [ "$stack_ok" = 1 ]; then
-        echo "dock-patches: all ${#patches[@]} patches already applied"
-        exit 0
-    fi
-fi
-for p in "${patches[@]}"; do
-    if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
+# A later patch can change lines an earlier one touched (0006 is written against the tree with 0001-0005
+# applied), so one earlier patch cannot be tested on its own once a later one is in. Find the last patch
+# that is applied (the highest whose reverse applies cleanly: the patches are a stack, applied in order),
+# report the ones up to it as applied, and apply the rest in order.
+last=-1
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    if git -C "$S" apply --reverse --check "${patches[$i]}" 2>/dev/null; then last=$i; break; fi
+done
+for ((i = 0; i < ${#patches[@]}; i++)); do
+    p="${patches[$i]}"
+    if [ $i -le $last ]; then
         echo "dock-patches: $(basename "$p") already applied"
     elif git -C "$S" apply --check "$p" 2>/dev/null; then
         git -C "$S" apply "$p"

@@ -913,6 +913,7 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
     {
         /* Common 1:1 sample-rate path: split ring into 1-2 contiguous chunks
          * (no per-frame 64-bit modulo) and hoist format/channel dispatch. */
+        const int nan_guard = g_pp_audio_nan_on ? 1 : 0;
         UInt32 rem = (UInt32)need;
         UINT32 pos = (UINT32)(play % cap);
         UInt32 done = 0;
@@ -933,6 +934,10 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
                 {
                     float s0 = sf[(size_t)f * 2 + 0];
                     float s1 = sf[(size_t)f * 2 + 1];
+                    if (__builtin_expect(nan_guard, 0)) {
+                        if (!(s0 >= -1.0e9f && s0 <= 1.0e9f)) s0 = 0.0f;
+                        if (!(s1 >= -1.0e9f && s1 <= 1.0e9f)) s1 = 0.0f;
+                    }
                     dst[(size_t)f * dev_ch + 0] += s0 * g00 + s1 * g10;
                     dst[(size_t)f * dev_ch + 1] += s0 * g01 + s1 * g11;
                 }
@@ -944,7 +949,11 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
                     const float *sf = (const float *)(src + (size_t)f * fb);
                     float l = 0.0f, r = 0.0f;
                     UINT32 c;
-                    for (c = 0; c < mch; c++) { l += sf[c] * s->mix_gain[c][0]; r += sf[c] * s->mix_gain[c][1]; }
+                    for (c = 0; c < mch; c++) {
+                        float v = sf[c];
+                        if (__builtin_expect(nan_guard, 0) && !(v >= -1.0e9f && v <= 1.0e9f)) v = 0.0f;
+                        l += v * s->mix_gain[c][0]; r += v * s->mix_gain[c][1];
+                    }
                     dst[(size_t)f * dev_ch + 0] += l;
                     if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
                 }
@@ -962,7 +971,7 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
                     if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
                 }
             }
-            else
+            else if (s->sample_bits == 32)
             {
                 const float inv32 = 1.0f / 2147483648.0f;
                 for (f = 0; f < chunk; f++)
@@ -971,6 +980,19 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
                     float l = 0.0f, r = 0.0f;
                     UINT32 c;
                     for (c = 0; c < mch; c++) { float v = (float)si[c] * inv32; l += v * s->mix_gain[c][0]; r += v * s->mix_gain[c][1]; }
+                    dst[(size_t)f * dev_ch + 0] += l;
+                    if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
+                }
+            }
+            else
+            {
+                /* 8-bit unsigned and packed 24-bit PCM */
+                for (f = 0; f < chunk; f++)
+                {
+                    const BYTE *fr = src + (size_t)f * fb;
+                    float l = 0.0f, r = 0.0f;
+                    UINT32 c;
+                    for (c = 0; c < mch; c++) { float v = ios_ring_sample(s, fr, c); l += v * s->mix_gain[c][0]; r += v * s->mix_gain[c][1]; }
                     dst[(size_t)f * dev_ch + 0] += l;
                     if (dev_ch > 1) dst[(size_t)f * dev_ch + 1] += r;
                 }

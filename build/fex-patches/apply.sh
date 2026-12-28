@@ -19,11 +19,11 @@
 set -eu
 set -o pipefail
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-S="$R/FEX"
+F="$R/FEX"
 shopt -s nullglob
-patches=("$R"/build/fex-patches/*.patch)
+all_patches=("$R"/build/fex-patches/*.patch)
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).
-[ ${#patches[@]} -gt 0 ] || exit 0
+[ ${#all_patches[@]} -gt 0 ] || exit 0
 mode=apply
 case "${1:-}" in
     "") ;;
@@ -31,87 +31,124 @@ case "${1:-}" in
     --check) mode=check ;;
     *) echo "usage: apply.sh [--revert | --check]" >&2; exit 2 ;;
 esac
-# The pinned FEX commit already holds every patch in this folder (its .madeira-patches file says so),
-# except changes to rpmalloc: that is a submodule of FEX, so they are applied here.
-if [ "$mode" = apply ] && [ -f "$F/.madeira-patches" ]; then
-    for p in "${patches[@]}"; do
-        grep -q '^+++ b/External/rpmalloc/' "$p" || continue
-        part=(-p3 --include='rpmalloc/*' "$p")
-        if git -C "$F/External/rpmalloc" apply --reverse --check "${part[@]}" 2>/dev/null; then
-            echo "fex-patches: rpmalloc part of $(basename "$p") already applied"
-        else
-            git -C "$F/External/rpmalloc" apply "${part[@]}"
-            echo "fex-patches: applied the rpmalloc part of $(basename "$p")"
-        fi
-    done
-    echo "fex-patches: in the pinned commit"
-    exit 0
-fi
 fexhash() { git -C "$F" rev-parse --short HEAD 2>/dev/null || echo unknown; }
 fail() { echo "fex-patches: $1 (FEX $(fexhash))" >&2; exit 1; }
-if [ "$mode" = revert ]; then
-    for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
-        p="${patches[$i]}"
-        if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
-            git -C "$S" apply --reverse "$p"
-            echo "fex-patches: reverted $(basename "$p")"
-        else
-            echo "fex-patches: $(basename "$p") is not applied, nothing to revert"
+
+# The pinned FEX commit already holds 0001..0121 (its .madeira-patches file says so),
+# except changes to rpmalloc (a submodule of FEX). Overlay patches sorted strictly
+# after 0121 are applied/checked/reverted on top of the pinned commit; 0001..0121 are
+# never reverted when .madeira-patches is present.
+if [ -f "$F/.madeira-patches" ]; then
+    patches=()
+    for p in "${all_patches[@]}"; do
+        base="$(basename "$p")"
+        if [[ "$base" > "0121-zzzz" ]]; then
+            patches+=("$p")
         fi
     done
-    exit 0
-fi
-touched=()
-while IFS= read -r f; do
-    [ -n "$f" ] && touched+=("$f")
-done < <(git apply --numstat "${patches[@]}" | awk -F'\t' 'NF >= 3 { print $3 }' | sort -u)
-if [ ${#touched[@]} -gt 0 ]; then
-    if [ -z "$(git -C "$S" status --porcelain -- "${touched[@]}")" ]; then
-        for p in "${patches[@]}"; do
-            git -C "$S" apply "$p"
-            echo "fex-patches: applied $(basename "$p")"
+    if [ "$mode" = apply ]; then
+        for p in "${all_patches[@]}"; do
+            grep -q '^+++ b/External/rpmalloc/' "$p" || continue
+            [ -d "$F/External/rpmalloc" ] || continue
+            part=(-p3 --include='rpmalloc/*' "$p")
+            if git -C "$F/External/rpmalloc" apply --reverse --check "${part[@]}" 2>/dev/null; then
+                echo "fex-patches: rpmalloc part of $(basename "$p") already applied"
+            elif git -C "$F/External/rpmalloc" apply --check "${part[@]}" 2>/dev/null; then
+                git -C "$F/External/rpmalloc" apply "${part[@]}"
+                echo "fex-patches: applied the rpmalloc part of $(basename "$p")"
+            else
+                echo "fex-patches: rpmalloc part of $(basename "$p") does not apply" >&2
+                exit 1
+            fi
         done
-        exit 0
-    fi
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-    git -C "$tmp" init -q
-    for f in "${touched[@]}"; do
-        if git -C "$S" cat-file -e "HEAD:$f" 2>/dev/null; then
-            mkdir -p "$tmp/$(dirname "$f")"
-            git -C "$S" show "HEAD:$f" > "$tmp/$f"
-        fi
-    done
-    stack_ok=1
-    for p in "${patches[@]}"; do
-        if ! git -C "$tmp" apply "$p" 2>/dev/null; then
-            stack_ok=0
-            break
-        fi
-    done
-    if [ "$stack_ok" = 1 ]; then
-        for f in "${touched[@]}"; do
-            if [ -e "$tmp/$f" ] && [ -e "$S/$f" ]; then
-                cmp -s "$tmp/$f" "$S/$f" || { stack_ok=0; break; }
-            elif [ -e "$tmp/$f" ] || [ -e "$S/$f" ]; then
-                stack_ok=0
-                break
+    elif [ "$mode" = revert ]; then
+        for ((i = ${#all_patches[@]} - 1; i >= 0; i--)); do
+            p="${all_patches[$i]}"
+            grep -q '^+++ b/External/rpmalloc/' "$p" || continue
+            [ -d "$F/External/rpmalloc" ] || continue
+            part=(-p3 --include='rpmalloc/*' "$p")
+            if git -C "$F/External/rpmalloc" apply --reverse --check "${part[@]}" 2>/dev/null; then
+                git -C "$F/External/rpmalloc" apply --reverse "${part[@]}"
+                echo "fex-patches: reverted the rpmalloc part of $(basename "$p")"
             fi
         done
     fi
-    if [ "$stack_ok" = 1 ]; then
-        echo "fex-patches: all ${#patches[@]} patches already applied"
+    if [ ${#patches[@]} -eq 0 ]; then
+        if [ "$mode" = apply ]; then echo "fex-patches: in the pinned commit"; fi
         exit 0
     fi
+else
+    patches=("${all_patches[@]}")
 fi
-for p in "${patches[@]}"; do
-    if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
-        echo "fex-patches: $(basename "$p") already applied"
-    elif git -C "$S" apply --check "$p" 2>/dev/null; then
-        git -C "$S" apply "$p"
-        echo "fex-patches: applied $(basename "$p")"
-    else
-        echo "fex-patches: $(basename "$p") does not apply on FEX $(git -C "$S" rev-parse --short HEAD)" >&2
-        exit 1
+
+if [ "$mode" = revert ]; then
+    for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+        p="${patches[$i]}"
+        if git -C "$F" apply --reverse --check "$p" 2>/dev/null; then
+            git -C "$F" apply --reverse "$p"
+            echo "fex-patches: reverted $(basename "$p")"
+        fi
+    done
+    exit 0
+fi
+
+# Patches stack on the same files (0003 changes lines 0002 added, 0004 changes lines 0001
+# added, ...), so test from the top down in a scratch copy of the touched files.
+scratch=""
+trap '[ -z "$scratch" ] || rm -rf "$scratch"' EXIT
+make_scratch() {
+    [ -z "$scratch" ] || rm -rf "$scratch"
+    scratch="$(mktemp -d)"
+    git -C "$scratch" init -q
+    local p f
+    for p in "${patches[@]}"; do
+        git -C "$scratch" apply --numstat "$p" | cut -f3- || fail "$(basename "$p") is not a readable patch"
+    done | sort -u > "$scratch/.files"
+    while IFS= read -r f; do
+        if [ -f "$F/$f" ]; then mkdir -p "$scratch/$(dirname "$f")"; cp "$F/$f" "$scratch/$f"; fi
+    done < "$scratch/.files"
+}
+make_scratch
+applied=()
+already=0
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    applied[$i]=0
+    if git -C "$scratch" apply --reverse --check "${patches[$i]}" 2>/dev/null; then
+        git -C "$scratch" apply --reverse "${patches[$i]}"
+        applied[$i]=1
+        already=$((already + 1))
     fi
 done
+if [ "$mode" = check ]; then
+    bad=0
+    for ((i = 0; i < ${#patches[@]}; i++)); do
+        p="${patches[$i]}"
+        if [ "${applied[$i]}" = 1 ]; then echo "fex-patches: $(basename "$p") already applied"
+        else echo "fex-patches: $(basename "$p") NOT APPLIED"; bad=$((bad + 1)); fi
+    done
+    [ $bad = 0 ] || { echo "fex-patches: $bad of ${#patches[@]} patches are not applied (FEX $(fexhash))" >&2; exit 1; }
+    exit 0
+fi
+if [ "$already" -eq "${#patches[@]}" ]; then
+    echo "fex-patches: all ${#patches[@]} patches already applied"
+    exit 0
+fi
+for ((i = 0; i < ${#patches[@]}; i++)); do
+    p="${patches[$i]}"
+    if [ "${applied[$i]}" = 1 ]; then
+        echo "fex-patches: $(basename "$p") already applied"
+    elif why=$(git -C "$F" apply --check "$p" 2>&1); then
+        git -C "$F" apply "$p"
+        echo "fex-patches: applied $(basename "$p")"
+    else
+        echo "$why" | head -5 | sed 's/^/    /' >&2
+        fail "$(basename "$p") is not applied and does not apply"
+    fi
+done
+# Verify the result: every patch must reverse-apply, from the top down, on a fresh copy of the tree as it is now.
+make_scratch
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    git -C "$scratch" apply --reverse --check "${patches[$i]}" 2>/dev/null || fail "after applying, $(basename "${patches[$i]}") does not reverse-apply: the tree is not the sum of the patches"
+    git -C "$scratch" apply --reverse "${patches[$i]}"
+done
+echo "fex-patches: all ${#patches[@]} patches verified"

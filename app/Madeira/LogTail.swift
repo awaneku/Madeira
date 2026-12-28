@@ -150,12 +150,16 @@ final class LogTail {
 
     private func flushLines() {
         var cursor = lineBuffer.startIndex
-        while let nlIdx = lineBuffer[cursor...].firstIndex(of: 0x0A) {
+        while cursor < lineBuffer.endIndex, let nlIdx = lineBuffer[cursor...].withUnsafeBytes({ raw -> Int? in
+            guard raw.count > 0, let base = raw.baseAddress,
+                  let hit = memchr(base, 0x0A, raw.count) else { return nil }
+            return cursor + base.distance(to: UnsafeRawPointer(hit))
+        }) {
             let slice = lineBuffer[cursor..<nlIdx]
             if !slice.isEmpty, let line = String(bytes: slice, encoding: .utf8) {
                 onLine(line)
             }
-            cursor = lineBuffer.index(after: nlIdx)
+            cursor = nlIdx + 1
         }
         if cursor > lineBuffer.startIndex {
             if cursor == lineBuffer.endIndex {

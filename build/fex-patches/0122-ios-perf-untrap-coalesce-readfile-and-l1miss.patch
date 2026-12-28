@@ -1,0 +1,170 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 81e4e5396..c8ccd4f1e 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -3374,9 +3374,29 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++#ifdef FEX_IOS_HOST
++    uint64_t SeenHostPages[8] {};
++    size_t SeenHostPageCount = 0;
++#endif
+     for (auto CodePage : BlockInfo->CodePages) {
+       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE) &&
+           !Thread->FrontendDecoder->TrappedBeforeDecoding(CodePage)) {
++#ifdef FEX_IOS_HOST
++        const uint64_t HostPage = CodePage & ~0x3fffULL;
++        bool Seen = false;
++        for (size_t i = 0; i < SeenHostPageCount; ++i) {
++          if (SeenHostPages[i] == HostPage) {
++            Seen = true;
++            break;
++          }
++        }
++        if (Seen) {
++          continue;
++        }
++        if (SeenHostPageCount < 8) {
++          SeenHostPages[SeenHostPageCount++] = HostPage;
++        }
++#endif
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 4946f5767..d12320bfc 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -302,11 +302,14 @@ public:
+     {   /* ml1124: process-wide L1-miss rate (every 2^20 misses, with the time) */
+       static std::atomic<uint64_t> IosL1Misses {0};
+       static std::atomic<int64_t> IosL1LastNs {0};
+-      const uint64_t M = IosL1Misses.fetch_add(1, std::memory_order_relaxed) + 1;
+-      if ((M & 0xfffff) == 0) {
++      static thread_local uint32_t TlsL1MissBatch = 0;
++      if ((++TlsL1MissBatch & 0xffu) == 0) {
++        const uint64_t M = IosL1Misses.fetch_add(256, std::memory_order_relaxed) + 256;
++        if ((M & 0xfffff) == 0) {
+         const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+         const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
+-        if (Last) LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20", M, 1048576.0 * 1e9 / double(Now - Last));
++          if (Last) LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20", M, 1048576.0 * 1e9 / double(Now - Last));
++        }
+       }
+     }
+ #endif
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 434e4fc77..14458259b 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -3689,6 +3689,10 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
++  if (!InvalidationTracker->IntersectsRWX(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++    return;
++  }
++
+   ThreadCreationMutex.lock();
+   CTX->GetCodeInvalidationMutex().lock();
+   if (InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 83c091c7b..76578c4e0 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -963,20 +963,34 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   }
+ 
+   auto UntrapHostPage = [&](uint64_t TrapPage) {
+-    // MADEIRA 16K traps: every RWX 4 KB page of the host page, each with its own untrap protection.
+-    for (uint64_t Page = TrapPage; Page < TrapPage + MADEIRA_TRAP_PAGE_SIZE; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+-      ULONG PageUntrapProt = 0;
+-      {
+-        std::shared_lock Lock(IntervalsLock);
+-        if (!RWXIntervals.Query(Page).Enclosed) {
+-          continue;
++    // MADEIRA 16K traps: query all 4 KB sub-pages under one shared lock and coalesce
++    // contiguous equal-protection runs into a single NtProtectVirtualMemory syscall.
++    static constexpr unsigned SubPages = MADEIRA_TRAP_PAGE_SIZE / FEXCore::Utils::FEX_PAGE_SIZE;
++    ULONG Prots[SubPages] {};
++    {
++      std::shared_lock Lock(IntervalsLock);
++      for (unsigned idx = 0; idx < SubPages; ++idx) {
++        const uint64_t Page = TrapPage + idx * FEXCore::Utils::FEX_PAGE_SIZE;
++        if (RWXIntervals.Query(Page).Enclosed) {
++          Prots[idx] = GetUntrapProt(Page);
+         }
+-        PageUntrapProt = GetUntrapProt(Page);
++      }
++    }
++    for (unsigned idx = 0; idx < SubPages; ) {
++      if (!Prots[idx]) {
++        ++idx;
++        continue;
++      }
++      const ULONG Prot = Prots[idx];
++      unsigned RunEnd = idx + 1;
++      while (RunEnd < SubPages && Prots[RunEnd] == Prot) {
++        ++RunEnd;
+       }
+       ULONG TmpProt;
+-      void* TmpAddress = reinterpret_cast<void*>(Page);
+-      SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, PageUntrapProt, &TmpProt);
++      void* TmpAddress = reinterpret_cast<void*>(TrapPage + idx * FEXCore::Utils::FEX_PAGE_SIZE);
++      SIZE_T TmpSize = static_cast<SIZE_T>(RunEnd - idx) * FEXCore::Utils::FEX_PAGE_SIZE;
++      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt);
++      idx = RunEnd;
+     }
+   };
+ 
+@@ -1090,6 +1104,20 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+ 
+ }
+ 
++bool InvalidationTracker::IntersectsRWX(uint64_t Address, uint64_t Size) const {
++  if (!Size) {
++    return false;
++  }
++  const uint64_t Start = FEXCore::AlignDown(Address, FEXCore::Utils::FEX_PAGE_SIZE);
++  const uint64_t End = Address + Size;
++  const uint64_t AlignedEnd = End > Address ? FEXCore::AlignUp(End, FEXCore::Utils::FEX_PAGE_SIZE) : ~uint64_t {0};
++  std::shared_lock Lock(IntervalsLock);
++  if (RWXIntervals.Empty()) {
++    return false;
++  }
++  return RWXIntervals.Intersect({Start, AlignedEnd});
++}
++
+ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index c87cc0416..b39051bcc 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -115,6 +115,9 @@ public:
+   void EnableHotSMCPages(uint32_t Threshold);
+   bool IsHotSMCPage(uint64_t Address) const;
+ 
++  // Fast shared-lock pre-check so non-RWX NtReadFile calls skip CodeInvalidationMutex/ThreadCreationMutex.
++  bool IntersectsRWX(uint64_t Address, uint64_t Size) const;
++
+   // Unprotects any RWX intervals in the input interval and invalidates code
+   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.
+   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index e1314730d..d464e981d 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -2546,6 +2546,9 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+   }
+   auto& InLockedRWXRead = GetFrontendThreadData(NotifyThread)->InLockedRWXRead;
+   if (!After) {
++    if (!InvalidationTracker->IntersectsRWX(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++      return;
++    }
+     ThreadCreationMutex.lock();
+     CTX->GetCodeInvalidationMutex().lock();
+     if (InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {

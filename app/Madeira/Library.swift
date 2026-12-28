@@ -2775,10 +2775,15 @@ final class LibraryModel: ObservableObject {
                 showGameView(reason: "surface")
             } else if Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
         }
-        // iPadOS gave the JIT pool less room than asked at launch: say so once the game is up.
-        if !smallPoolNoted, !launching, current != nil {
+        // iPadOS gave the JIT pool less room than asked at launch. Without pool-split that is
+        // nearly every start (896 MB asked, 560-630 MB given, the main thread's stack splits the
+        // band), and most games never need more, so the banner only alarmed players. Off by
+        // default: a start that really runs out says "Not enough memory" (poolRestartNote).
+        // env.MADEIRA_JIT_SMALL_NOTICE = 1 brings the banner back.
+        if !smallPoolNoted, !launching, current != nil, JITPoolMeter.current.shrunk,
+           MadeiraConfig.flag("MADEIRA_JIT_SMALL_NOTICE", fallback: false) {
             let poolState = JITPoolMeter.current
-            if poolState.shrunk, let usablePoolMB = JITPoolMeter.usableMB(poolState), usablePoolMB < 640 {
+            if let usablePoolMB = JITPoolMeter.usableMB(poolState), usablePoolMB < 640 {
                 smallPoolNoted = true
                 let words = "JIT memory is small this time (\(usablePoolMB) MB). " +
                     "Big games may stop loading; closing and reopening Madeira can give more."
@@ -7820,9 +7825,9 @@ enum FrameTimes {
     static func current(windowMs: UInt32) -> Double? {
         let (ms, since) = read(windowMs: windowMs, max: 512)
         let mean = ms.isEmpty ? 0 : ms.reduce(0, +) / Double(ms.count)
-        let value = max(mean, since > mean ? since : 0,
-                        ObeliskLinuxSession.shared.isGameSession ? ObeliskLinuxSession.shared.recentMaxFrameMs : 0)
-        return value > 0 ? value : nil
+        let value = max(mean, since > mean ? since : 0)
+        let shown = ObeliskLinuxSession.shared.isGameSession ? max(value, ObeliskLinuxSession.shared.recentMaxFrameMs) : value
+        return shown > 0 ? shown : nil
     }
 }
 
@@ -7924,8 +7929,6 @@ struct LibraryMetrics: View {
     /// Measured from the present path, like the graph (1000 / FPS hid the slow frames).
     @State private var frameMs: Double?
     @State private var memory = 0
-    /// Used and total MB of the JIT pool ("374/560"), or FULL once code did not fit (JITPoolMeter).
-    @State private var jitMemory = "–"
     @State private var battery = -1
     /// iOS lowers clocks from .serious on, so a frame rate that sags after a few
     /// minutes can be told apart from one the game or the runtime caused.
@@ -8012,7 +8015,7 @@ struct LibraryMetrics: View {
             }()
             result.append(Cell(id: "jit", label: "JIT", value: jitValue, width: 78, tint: jitTint))
         }
-        if model.overlayFields.contains("Swap & donor") {
+        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
             if donorPoolMB > 0 { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
             if Self.swapDiskOverlay {
                 result.append(Cell(id: "swap", label: "SWAP", value: "\(swapDiskMB)", width: 54))
@@ -8126,12 +8129,12 @@ struct LibraryMetrics: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(parts.joined(separator: ", "))
             .onAppear {
-                lastCount = madeira_shown_frame_count(); lastTime = Date()
+                lastCount = ObeliskLinuxSession.sessionShownFrames(); lastTime = Date()
                 UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")
                 applyGPUMeter()
                 jitPool = JITPoolMeter.current
             }
-            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
+            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_total_enable(SessionSummary.gpuMeterWanted ? 1 : 0) }
             .onChange(of: model.overlayFields) { _, _ in
                 UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")
                 applyGPUMeter()
@@ -8163,7 +8166,7 @@ struct LibraryMetrics: View {
                 }
                 if model.overlayFields.contains("CPU") { cpu = cpuMeter.sample() }
                 if model.overlayFields.contains("JIT memory") { jitPool = JITPoolMeter.current }
-                if model.overlayFields.contains("Swap & donor") {
+                if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
                     var file: UInt64 = 0, donated: UInt64 = 0, pool: UInt64 = 0, guarded: UInt64 = 0
                     madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)
                     swapFileMB = Int(file); donatedMB = Int(donated); donorPoolMB = Int(pool); donorGuarded = Int(guarded)
@@ -8211,7 +8214,7 @@ struct LibraryMetrics: View {
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).
         if model.overlayFields.contains("JIT memory") { result.append(JITPoolMeter.text(jitPool) ?? "JIT —") }
-        if model.overlayFields.contains("Swap & donor") {
+        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
             // RAM above is the app's own footprint; donated memory is billed to the
             // extension's ledger, so it is shown beside it rather than added to it.
             if donorPoolMB > 0 {

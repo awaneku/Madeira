@@ -1349,9 +1349,12 @@ static int mad_airconv_convert(struct madeira_ir_convert_args *a,
             { const char *stamp = MAD_SC_BUILD;
               mad_sc_hash_add(&key, stamp, strlen(stamp)); }
             if (ia_nel) mad_sc_hash_add(&key, ia_el, (size_t)ia_nel * sizeof ia_el[0]);
-            if (a->vs_bytecode && a->vs_bytecode_len && mad_vsps_fill_enabled())
+            if (a->vs_bytecode && a->vs_bytecode_len && mad_vsps_fill_enabled()) {
                 mad_sc_hash_add(&key, (const void *)(uintptr_t)a->vs_bytecode,
                                 (size_t)a->vs_bytecode_len);
+                const char *pt = getenv("MADEIRA_PS_PAIR_TYPES");
+                if (pt && pt[0] == '1') mad_sc_hash_add(&key, "ps-pair-types", 13);
+            }
             if (a->ps_valid) {
                 uint32_t pv[4] = { a->ps_sample_mask, a->ps_flags, a->ps_unorm_output_mask, 1u };
                 mad_sc_hash_add(&key, pv, sizeof pv);
@@ -1378,8 +1381,8 @@ static int mad_airconv_convert(struct madeira_ir_convert_args *a,
             goto done;
         }
 
-        a->ret_cb_table_bind  = refl.ConstanttBufferTableBindIndex;   /* the header's spelling */
-        a->ret_arg_table_bind = refl.ArgumentBufferBindIndex;
+        a->ret_cb_table_bind  = mad_air_cb_bind(refl.ConstanttBufferTableBindIndex);   /* the header's spelling */
+        a->ret_arg_table_bind = mad_air_arg_bind(refl.ArgumentBufferBindIndex);
         a->ret_arg_qwords     = refl.ArgumentTableQwords;
         a->ret_tg_size[0] = refl.ThreadgroupSize[0];
         a->ret_tg_size[1] = refl.ThreadgroupSize[1];

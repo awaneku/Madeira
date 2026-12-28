@@ -1,30 +1,17 @@
-From: Madeira <noreply@madeira.local>
-Subject: [PATCH] winegstreamer: handle video_processor flush/drain and write-only output lock
-
-Forward MFT_MESSAGE_COMMAND_FLUSH and MFT_MESSAGE_COMMAND_DRAIN to
-wg_transform, and lock wg_transform_read_mf output 2D surfaces write-only
-(wg_transform_push_mf read-only) to avoid a full-frame GPU->CPU readback
-before overwriting the output texture.
----
-diff --git a/dlls/winegstreamer/video_processor.c b/dlls/winegstreamer/video_processor.c
-index 229fe0d482c..0be74025856 100644
---- a/dlls/winegstreamer/video_processor.c
-+++ b/dlls/winegstreamer/video_processor.c
-@@ -674,6 +674,23 @@ static HRESULT WINAPI video_processor_ProcessMessage(IMFTransform *iface, MFT_ME
+diff --git a/dlls/msvproc/video_processor.c b/dlls/msvproc/video_processor.c
+index f2ad3e0fe78..d64435d66a0 100644
+--- a/dlls/msvproc/video_processor.c
++++ b/dlls/msvproc/video_processor.c
+@@ -1060,6 +1060,18 @@ static HRESULT WINAPI video_processor_ProcessMessage(IMFTransform *iface, MFT_ME
          }
          return S_OK;
  
 +    case MFT_MESSAGE_COMMAND_FLUSH:
-+        if (processor->wg_transform)
-+            wg_transform_flush(processor->wg_transform);
-+        wg_sample_queue_flush(processor->wg_sample_queue, true);
++        av_frame_unref(&processor->current_frame);
++        processor->current_frame.width = 0;
 +        return S_OK;
 +
 +    case MFT_MESSAGE_COMMAND_DRAIN:
-+        if (processor->wg_transform)
-+            wg_transform_drain(processor->wg_transform);
-+        return S_OK;
-+
 +    case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
 +    case MFT_MESSAGE_NOTIFY_END_STREAMING:
 +    case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
@@ -35,7 +22,7 @@ index 229fe0d482c..0be74025856 100644
          FIXME("Ignoring message %#x.\n", message);
          return S_OK;
 diff --git a/dlls/winegstreamer/wg_sample.c b/dlls/winegstreamer/wg_sample.c
-index 05a9425a98e..1bb5d8831f1 100644
+index 5865df61b95..c32ddbb4c82 100644
 --- a/dlls/winegstreamer/wg_sample.c
 +++ b/dlls/winegstreamer/wg_sample.c
 @@ -98,7 +98,8 @@ static const struct wg_sample_ops mf_sample_ops =
@@ -57,7 +44,7 @@ index 05a9425a98e..1bb5d8831f1 100644
          {
              IMFMediaBuffer_Release(sample->u.mf.buffer);
              sample->u.mf.buffer = NULL;
-@@ -157,6 +158,11 @@ fail:
+@@ -155,6 +156,11 @@ fail:
      return hr;
  }
  
@@ -69,7 +56,7 @@ index 05a9425a98e..1bb5d8831f1 100644
  static const struct wg_sample_ops quartz_sample_ops;
  
  static inline struct sample *unsafe_quartz_from_wg_sample(struct wg_sample *wg_sample)
-@@ -350,7 +356,7 @@ HRESULT wg_transform_push_mf(wg_transform_t transform, IMFSample *sample,
+@@ -348,7 +354,7 @@ HRESULT wg_transform_push_mf(wg_transform_t transform, IMFSample *sample,
  
      TRACE_(mfplat)("transform %#I64x, sample %p, queue %p.\n", transform, sample, queue);
  
@@ -78,7 +65,7 @@ index 05a9425a98e..1bb5d8831f1 100644
          return hr;
  
      if (SUCCEEDED(IMFSample_GetSampleTime(sample, &time)))
-@@ -385,7 +391,7 @@ HRESULT wg_transform_read_mf(wg_transform_t transform, IMFSample *sample,
+@@ -383,7 +389,7 @@ HRESULT wg_transform_read_mf(wg_transform_t transform, IMFSample *sample,
  
      TRACE_(mfplat)("transform %#I64x, sample %p, flags %p.\n", transform, sample, flags);
  

@@ -1,16 +1,8 @@
-From: Madeira <noreply@madeira.local>
-Subject: [PATCH] mfreadwrite: preserve DXGI/D3D9 surface samples and forward bind flags
-
-When a decoder or video_processor MFT already outputs a D3D11 (IMFDXGIBuffer)
-or D3D9 (MR_BUFFER_SERVICE) sample allocated from the D3D manager, do not copy
-it through stream->allocator's own unshared surface pool. Also forward
-MF_SOURCE_READER_D3D11_BIND_FLAGS to stream->allocator attributes.
----
 diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
-index 68b90357928..030ad745831 100644
+index 6ba5c9d0f01..ed7dd0088e0 100644
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
-@@ -1219,6 +1219,43 @@ static struct stream_response * media_stream_detach_response(struct source_reade
+@@ -1304,6 +1304,43 @@ static struct stream_response * media_stream_detach_response(struct source_reade
      return response;
  }
  
@@ -54,9 +46,9 @@ index 68b90357928..030ad745831 100644
  static struct stream_response *media_stream_pop_response(struct source_reader *reader, struct media_stream *stream)
  {
      struct stream_response *response;
-@@ -1232,7 +1269,8 @@ static struct stream_response *media_stream_pop_response(struct source_reader *r
- 
-         if (!stream) stream = &reader->streams[response->stream_index];
+@@ -1318,7 +1355,8 @@ static struct stream_response *media_stream_pop_response(struct source_reader *r
+         if (!stream && response->stream_index < reader->stream_count)
+             stream = &reader->streams[response->stream_index];
  
 -        if (response->sample && stream->allocator)
 +        if (response->sample && stream->allocator
@@ -64,7 +56,7 @@ index 68b90357928..030ad745831 100644
          {
              /* Return allocation error to the caller, while keeping original response sample in for later. */
              if (SUCCEEDED(hr = IMFVideoSampleAllocatorEx_AllocateSample(stream->allocator, &sample)))
-@@ -1955,12 +1993,15 @@ static HRESULT source_reader_set_compatible_media_type(struct source_reader *rea
+@@ -2112,12 +2150,15 @@ static HRESULT source_reader_set_compatible_media_type(struct source_reader *rea
  static HRESULT source_reader_create_sample_allocator_attributes(const struct source_reader *reader,
          IMFAttributes **attributes)
  {
@@ -82,7 +74,7 @@ index 68b90357928..030ad745831 100644
      IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED, &shared);
      IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, &shared_without_mutex);
  
-@@ -1969,6 +2010,9 @@ static HRESULT source_reader_create_sample_allocator_attributes(const struct sou
+@@ -2126,6 +2167,9 @@ static HRESULT source_reader_create_sample_allocator_attributes(const struct sou
      else if (shared)
          hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED, TRUE);
  

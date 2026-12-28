@@ -151,3 +151,6 @@ const char *madeira_phone_pointer_status(void);
 /* DonorPool.m: donated regions mapped together for Wine Linux's swap tier (LKD_SWAP_DONOR).
  * Returns the bytes mapped at *base, or 0. Blocks up to ~15 s. */
 unsigned long long ObeliskLinuxDonorStart(long megabytes, unsigned long long *base);
+
+/* Winios.m: register an iOS 27 UISceneAccessory without requiring iOS 27 SDK headers (Xcode 26.6). */
+id _Nullable madeira_register_external_scene_accessory(UIViewController * _Nullable vc, UISceneConfiguration * _Nullable cfg);

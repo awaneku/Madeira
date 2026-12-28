@@ -500,8 +500,13 @@ final class LogStore: ObservableObject {
         stateLock.unlock()
         entries.removeAll()
         fileLock.lock()
-        stderrMatchesFile = false
-        try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
+        let viaStderr = Self.huntLogFiles && Self.stderrIsFile(logFileURL.path)
+        try? LogRuns.initialHeader().write(to: logFileURL, atomically: true, encoding: .utf8)   // madeira-log-summary: the block at the top
+        if viaStderr, case let fd = open(logFileURL.path, O_WRONLY | O_APPEND), fd >= 0 {
+            dup2(fd, STDERR_FILENO)
+            close(fd)
+        }
+        stderrMatchesFile = viaStderr
         fileLock.unlock()
     }
 

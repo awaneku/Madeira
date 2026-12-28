@@ -33,6 +33,8 @@ from pathlib import Path
 p = Path(sys.argv[1])
 need_5arg = sys.argv[2] == "1"
 s = p.read_text()
+if "return atomic_fetch_add_explicit(reinterpret_cast<threadgroup atomic_int *>(out_count), 1, memory_order_relaxed);" in s:
+    sys.exit(0)
 call4 = "  return __metal_atomic_fetch_add_explicit(out_count, 1, int(memory_order_relaxed), __METAL_MEMORY_SCOPE_THREADGROUP__);\n"
 call5 = "  return __metal_atomic_fetch_add_explicit(out_count, 1, int(memory_order_relaxed), __METAL_MEMORY_SCOPE_THREADGROUP__, __METAL_MEMORY_FLAGS_NONE__);\n"
 want = call5 if need_5arg else call4

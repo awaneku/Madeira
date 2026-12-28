@@ -25,20 +25,21 @@ This port supplies that unix side in `libntdll_unix.a`, bound by name in
 `load_builtin_unixlib()` (`build/ntdll-unix/virtual_ios.c`).
 
 **32-bit (WoW64) and 64-bit (ARM64EC) processes both get it.** The ARM64EC
-farm ships `winegstreamer.dll`, `wmadmod.dll`, `msvproc.dll`, `colorcnv.dll`,
-and `resampledmo.dll`, so an x64 program's xWMA voices (XAudio2/FAudio's WMA
-decoder DMO) and Media Foundation MP4/MOV video/audio cutscenes (Unity
-`WindowsVideoMedia`, MF Source Reader + Video Processor / Resampler) decode
-natively through VideoToolbox, AudioToolbox, and `libswresample`.
-`MADEIRA_WG_64BIT=0` gives 64-bit processes the generic stub table again and
-refuses 64-bit `wg_parser_create`.
+farm ships `winegstreamer.dll` and `wmadmod.dll`, so an x64 program's xWMA
+voices (XAudio2/FAudio's WMA decoder DMO) decode instead of playing silence.
+A 64-bit process gets the transforms only (WMA, WMV, H.264 and AAC): its
+`wg_parser` (quartz / Media Foundation source) is refused as before unless
+`MADEIRA_WG_64BIT=1`.
+`MADEIRA_WG_64BIT=0` gives 64-bit processes the generic stub table again.
 
 ## Pieces
 
 | File | What it is |
 |---|---|
-| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset: WMA v1/v2/Pro/Lossless and XMA1/2 audio decoders, raw uncompressed video format conversion / scaling (`msvproc.dll`, `colorcnv.dll`), and uncompressed PCM/float resampling via `libswresample` (`resampledmo.dll`). Compressed video/audio codecs (AAC, H.264, WMV) remain refused as transforms, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
-| `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov), MPEG audio / PCM decode through libavcodec + libswresample, a packet queue, B-frame reordering, keyframe seek with exact trim, and conversion to the formats `quartz_parser.c` / `media_source.c` ask for. |
+| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2. The two files below add the video decoders and AAC; other transforms are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. (Wine's resampler, colour converter and video processor no longer come through here: since Wine 11.22 they are PE code in `resampledmo.dll`, `colorcnv.dll` and `msvproc.dll`.) |
+| `build/ntdll-unix/wg_transform_avc_ios.c` | `#include`d by the file above: the H.264 and AAC decoder transforms, on VideoToolbox and AudioToolbox. |
+| `build/ntdll-unix/wg_transform_wmv_ios.c` | Likewise: the WMV decoder transform behind the WMVideo Decoder DMO/MFT (WMV1, WMV2, WMV3, WMVA, WVC1), on libavcodec; see below. |
+| `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov; asf, mpeg, mpegvideo), MPEG audio / PCM / WMA decode through libavcodec + libswresample, Windows Media, MS-MPEG4 and MPEG-1/2 video decoded in software by libavcodec (soft-video), a packet queue with back-pressure, B-frame reordering, keyframe seek with exact trim, and conversion (`mav_convert_picture`, which the WMV transform uses too) to the formats `quartz_parser.c`, `media_source.c` and `wm_reader.c` ask for: NV12, I420, YV12, YUY2, UYVY, YVYU, BGRx, BGRA, RGBA, 24-bit BGR (the WM reader's default, bottom-up), RGB565 and RGB555. |
 | `build/ntdll-unix/wg_parser_apple_ios.c` | H.264/HEVC on VideoToolbox (NV12 out) and AAC on an AudioToolbox AudioConverter (float PCM out). Its own translation unit with no Wine or FFmpeg header. |
 | `build/ntdll-unix/wg_parser_backend_ios.h` | The contract between the core and a decoder backend; plain C types only, so the host test can supply stub backends. |
 | `build/ffmpeg/build.sh` | FFmpeg 7.1.5, pinned by SHA-256, LGPL-only configuration. |
@@ -176,7 +177,8 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MADEIRA_WG_64BIT` | on | `0`: 64-bit processes get the stub table again and 64-bit `wg_parser` creation is refused. |
+| `MADEIRA_MF_CPU_VIDEO` | off | `1`: default to the 64-bit parser, ARGB32 video and the DXMT CPU-backed sample fallback. Nonempty individual settings below take precedence. |
+| `MADEIRA_WG_64BIT` | transforms only | `0`: 64-bit processes get the stub table again; `1`: their `wg_parser` too (see above). |
 | `MADEIRA_WG_PARSER` | on | `0`: `wg_parser_create` returns `STATUS_NOT_IMPLEMENTED` again, as before this series; quartz and the MF source then fail the way they did. The WMA decoder is unaffected. |
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV or an ASF/MPEG file is refused at connect. |
 | `MADEIRA_WG_SOFT_VIDEO` | on | `0`: ASF (WMV/WMA) and MPEG-1/2 files are refused at connect. |
@@ -253,8 +255,8 @@ was ever asked for.
   FFmpeg's own encoders at several rates and channel counts, drives them
   through the `wg_transform` entries the way `wma_decoder.c` does, to s16 and
   to float, with the parameter search on and off, and requires audio with the
-  right level and fundamental back, plus raw video conversion (`vproc`) and PCM
-  resampling (`resamp`) transform checks. Bit-reservoir (superframe) streams are not covered:
+  right level and fundamental back. Also checks that 64-bit callers keep the
+  stub table by default. Bit-reservoir (superframe) streams are not covered:
   FFmpeg cannot encode them.
 - `tests/x86/wma-x86.c` (`build-wma-test.sh`): a 32-bit program that
   reaches the WMA decoder exactly as FAudio does and checks that the decoded

@@ -1309,8 +1309,21 @@ OVERLAY = {
     "eco": { "note": 'Runs guest threads at a lower iOS QoS class so the system favours efficiency and saves power; can cost speed. Class chosen by eco-qos.',"title": "Eco scheduling"},
     "eco-qos": {"title": "Eco QoS class", "kind": "choice", "note": "The QoS class guest threads run at while eco is on.",
                 "choices": [("", "Utility (default)"), ("background", "Background"), ("initiated", "User initiated")]},
-    "env.MADEIRA_WG_64BIT": {"category": "Media", "title": "Media: 64-bit winegstreamer (WMA + MP4 + MFTs)",
-                "note": "Default on: 64-bit (ARM64EC) processes get winegstreamer's unix table (WMA/xWMA decoder, MP4/MOV wg_parser, video processor, and PCM resampler). 0 restores the stub table and disables 64-bit media playback."},
+    "env.MADEIRA_WG_VIDEO_AHEAD": {"title": "Media: decode video ahead (32-bit programs)",
+                "kind": "bool", "default": "0",
+                "note": "Off by default. 1: each video stream of a movie decodes ahead on a thread of its own, so the sound is not held "
+                        "up behind a picture (Senren*Banka). 0: on the thread that asks for it."},
+    "env.MADEIRA_WG_BACKPRESSURE": {"title": "Media: a slow movie reader holds the file reader back", "kind": "bool", "default": "1",
+                "note": "On by default. When a movie's picture is read more slowly than its sound, the reader waits after 16 MB "
+                        "instead of dropping pictures after 64 MB. 0: as before."},
+    "env.MADEIRA_WG_COMPRESSED": {"title": "Media: compressed WMV/WMA samples (32-bit programs)",
+                "note": "0 refuses the WM reader's compressed samples of an ASF again; by default an application that "
+                        "decodes them itself (KiriKiri's movie plugin, through the WMV/WMA decoder DMOs) gets the file's packets."},
+    "env.MADEIRA_WG_WMV_TRANSFORM": {"title": "Media: WMV video decoder",
+                "note": "0 refuses the Windows Media video transform again, as before: the WMVideo Decoder DMO and MFT cannot be "
+                        "created. By default they decode WMV1/2/3, WMVA and WVC1 with libavcodec. WMA is unaffected."},
+    "env.MADEIRA_WG_64BIT": {"category": "Media", "title": "Media: 64-bit winegstreamer parser",
+                "note": "Default: 64-bit (ARM64EC) processes get winegstreamer's unix table for WMA/MFT transforms (H.264, AAC, WMV), while 64-bit wg_parser is opt-in (1 or env.MADEIRA_MF_CPU_VIDEO = 1). 0 restores the stub table."},
     "env.MADEIRA_WG_VIDEO": {"category": "Media", "title": "Media: MP4 video",
                 "note": "0 limits the media parser to MP3/WAV; by default MP4 with H.264/HEVC video decodes through VideoToolbox and AAC audio decodes through AudioToolbox."},
     "env.MADEIRA_WOW_RWX_PLAIN": {"category": "Memory & JIT pool", "note": "Unset: a 32-bit window's anonymous RWX memory is plain read/write to the host once Wine Mono's libmono-2.0-x86.dll is mapped there (ml1279/ml1282). 1: in every 32-bit window. 0: never (stores go through the JIT pool's alias, and FEX's Mono bridge stays off)."},

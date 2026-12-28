@@ -3282,6 +3282,8 @@ struct ios_jit_anon_alias {
     uintptr_t jit_rx_alias;
 };
 static struct ios_jit_anon_alias ios_jit_anon_aliases[IOS_JIT_MAX_ANON_ALIASES];
+static uintptr_t ios_anon_va_min = ~(uintptr_t)0;
+static uintptr_t ios_anon_va_max = 0;
 static volatile int ios_jit_anon_alias_count = 0;
 /* ml630: census — live entries, tombstones (reclaimed slots) and the high-water
  * mark, so "how close are we to the ceiling" is answerable from any run. */
@@ -3301,8 +3303,6 @@ static volatile int ios_jit_anon_alias_tombstones = 0;
 static volatile unsigned int ios_alias_write_gen[IOS_JIT_MAX_ANON_ALIASES];
 static volatile unsigned int ios_alias_written[IOS_JIT_MAX_ANON_ALIASES];
 static volatile unsigned long long ios_alias_highest[IOS_JIT_MAX_ANON_ALIASES];
-static uintptr_t ios_anon_va_min = ~(uintptr_t)0;
-static uintptr_t ios_anon_va_max = 0;
 extern volatile int madeira_diag_enabled;
 
 void ios_jit_anon_alias_note_write( unsigned long long addr )

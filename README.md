@@ -63,33 +63,13 @@ A free Apple ID signs the app for 7 days. Refresh it with the app that installed
 - **Your controls:** Bluetooth controllers, touch controls, keyboard, mouse and trackpad.
 - **Your settings:** graphics, memory and fixes for each game.
 
-| Topic | Document |
-|---|---|
-| Building from a clean checkout | [`docs/BUILDING.md`](docs/BUILDING.md) |
-| StikDebug and built-in JIT setup | [`docs/JIT.md`](docs/JIT.md) |
-| The game library | [`docs/LIBRARY.md`](docs/LIBRARY.md) |
-| Steam sign-in, library and downloads | [`docs/STEAM_SIGNIN.md`](docs/STEAM_SIGNIN.md), [`docs/STEAM_LIBRARY.md`](docs/STEAM_LIBRARY.md) |
-| Steam Cloud saves | [`docs/STEAM_CLOUD.md`](docs/STEAM_CLOUD.md) |
-| Madeira Dock (the Steam client) | [`docs/MADEIRA_DOCK.md`](docs/MADEIRA_DOCK.md) |
-| 32-bit games (WoW64) | [`docs/WOW64.md`](docs/WOW64.md) |
-| Controllers and touch controls | [`docs/CONTROLLERS.md`](docs/CONTROLLERS.md) |
-| Keyboard, mouse and trackpad | [`docs/KEYBOARD_MOUSE.md`](docs/KEYBOARD_MOUSE.md) |
-| Audio and video | [`docs/MEDIA.md`](docs/MEDIA.md) |
-| Branch notes (`fix/ci-media-jit-pool`) | [`docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md`](docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md) |
-| Licensing in detail | [`docs/LICENSING.md`](docs/LICENSING.md) |
+Many games start and some play well, but it varies from game to game. Ask on [Discord](https://discord.gg/4t5mNjwCn7) if one doesn't.
 
 ## What changed on `fix/ci-media-jit-pool`
 
-This branch focuses on Media Foundation video playback, FEX runtime stability, JIT pool reliability, the in-game performance overlay, and GitHub Actions CI compatibility on `macos-26-intel`:
+This fork integrates upstream `main` with Media Foundation, FEX, DXMT, JIT pool, performance overlay, and `macos-26-intel` CI improvements. See [`docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md`](docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md) for full technical notes and patch layout.
 
-- **Media Foundation MP4 & DXGI playback:** Enabled 64-bit MP4 playback (`winegstreamer` / VideoToolbox / AudioToolbox), preserved DXGI samples in `mfreadwrite`, fixed `video_processor` flush/write locks, added an ARM64 NEON NV12→RGB fast path, and enabled iOS DXMT shared textures with keyed-mutex + GPU fence synchronization.
-- **FEX freeze & livelock fixes:** Broke the `CodeInvalidationMutex` ↔ `CodeBufferListLock` AB-BA deadlock, skipped internal FEX arena/JIT pool memory notifications, untrapped straddled next 16 KB host pages on cross-page SMC stores, and added a SIMD store fast path (`STR`/`STUR`/`STNP`/`STP`) to avoid backpatch spinlock contention.
-- **JIT pool & performance overlay:** Defaulted `pool-split` to `1` with a `<640 MB` warning gate, guarded the `0x140000000` executable window during placement, and added the missing visible `JIT` cell (`used/total` MB) to `LibraryMetrics` in the in-game overlay.
-- **CI runner support:** Updated `.github/workflows/build.yml` and build scripts to run on `macos-26-intel` with `x86_64` host tool fallbacks.
-
-For full technical details, patch layout, verification results, and known issues, see [`docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md`](docs/BRANCH_NOTES_FIX_CI_MEDIA_JIT_POOL.md).
-
-## Licensing
+## For developers
 
 [How it works](docs/HOW_IT_WORKS.md) · [Build from source](docs/BUILDING.md) · [All documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 

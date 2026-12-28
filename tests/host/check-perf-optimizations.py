@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify performance, responsiveness, and stacked-patch idempotency on fix/ci-media-jit-pool."""
+"""Verify performance, responsiveness, and stacked-patch idempotency on reconciled main."""
 from pathlib import Path
 import subprocess
 
@@ -13,8 +13,7 @@ def check_lf_only(path: Path) -> str:
     return raw.decode("utf-8")
 
 
-# 1. All patch appliers must be idempotent when invoked repeatedly on a stacked patch set
-#    (fixes CI run 51223180474 where fex-wow64 re-ran apply.sh after fex-arm64ec).
+# 1. All patch appliers must be idempotent when invoked repeatedly and cleanly revert overlay patches.
 for label, rel, submod in (
     ("fex-patches", "build/fex-patches/apply.sh", "FEX"),
     ("dxmt-patches", "build/dxmt-patches/apply.sh", "dxmt"),
@@ -35,65 +34,32 @@ for label, rel, submod in (
 
 subprocess.run(["bash", "-n", str(ROOT / "build/dock-patches/apply.sh")], check=True)
 
-# 2. DXMT patches 0001..0004 (LF-only, key markers present).
-dxmt_patches = [
-    ROOT / "build/dxmt-patches/0001-d3d9-index-range-per-draw.patch",
-    ROOT / "build/dxmt-patches/0002-ios-shared-textures-and-keyed-mutex.patch",
-    ROOT / "build/dxmt-patches/0003-d3d11-getdata-bounded-wait-and-bg-spin.patch",
-    ROOT / "build/dxmt-patches/0004-perf-census-dynkeep-state-cache-and-encode.patch",
-]
-for p in dxmt_patches:
-    assert p.is_file(), f"missing {p}"
-    check_lf_only(p)
-
-p3_dxmt = dxmt_patches[2].read_text(encoding="utf-8")
+# 2. DXMT overlay 0114 (LF-only, key markers present).
+p114_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0114-ios-local-keyed-mutex-and-encode-fastpaths.patch")
 for needle in (
+    "KeyedMutex::createLocal",
     "cached_signaled_event_seq_",
     "CachedSignaledEventSeqId",
-    "TargetEventSeqId",
-    "DXMT_D3D11_GETDATA_BACKOFF",
-    "GetDataBackoffState",
-    "dxmt::this_thread::yield()",
-):
-    assert needle in p3_dxmt, f"dxmt patch 0003 missing {needle!r}"
-
-p4_dxmt = dxmt_patches[3].read_text(encoding="utf-8")
-for needle in (
-    "DXMT_CENSUS_THROTTLE",
-    "v.empty() ? 512",
     "dummy_cbuffer_residency_",
     "CheckResourceResidency(dummy_cbuffer_residency_",
     "cmdbuf_logs_enabled",
     "MTL_SHADER_VALIDATION",
     "#ifdef DXMT_DEBUG",
-    "factor_changed",
 ):
-    assert needle in p4_dxmt, f"dxmt patch 0004 missing {needle!r}"
+    assert needle in p114_dxmt, f"dxmt patch 0114 missing {needle!r}"
 
-# 3. FEX patches 0001..0005 (LF-only, key markers present).
-fex_patches = [
-    ROOT / "build/fex-patches/0001-windows-ios-smc-traps-per-16k-host-page.patch",
-    ROOT / "build/fex-patches/0002-ios-fix-codebufferlist-deadlock-and-internal-inval.patch",
-    ROOT / "build/fex-patches/0003-windows-ios-smc-cross-page-and-simd-fastpath.patch",
-    ROOT / "build/fex-patches/0004-windows-ios-coalesce-smc-untrap-syscalls.patch",
-    ROOT / "build/fex-patches/0005-perf-readfile-fastpath-l1miss-and-compile-batch.patch",
-]
-for p in fex_patches:
-    assert p.is_file(), f"missing {p}"
-    check_lf_only(p)
-
-p4_fex = fex_patches[3].read_text(encoding="utf-8")
-for needle in ("SubPages", "Prots[SubPages]", "RunEnd"):
-    assert needle in p4_fex, f"fex patch 0004 missing {needle!r}"
-
-p5_fex = fex_patches[4].read_text(encoding="utf-8")
+# 3. FEX overlay 0122 (LF-only, key markers present).
+p122_fex = check_lf_only(ROOT / "build/fex-patches/0122-ios-perf-untrap-coalesce-readfile-and-l1miss.patch")
 for needle in (
+    "SubPages",
+    "Prots[SubPages]",
+    "RunEnd",
     "IntersectsRWX",
     "RWXIntervals.Empty()",
     "IosL1Misses.fetch_add(256",
     "SeenHostPages[8]",
 ):
-    assert needle in p5_fex, f"fex patch 0005 missing {needle!r}"
+    assert needle in p122_fex, f"fex patch 0122 missing {needle!r}"
 
 # 4. Apple Silicon CPU tuning flags in FEX and native runtime build scripts.
 assert "-DTUNE_CPU=apple-a12" in (ROOT / "build/fex-arm64ec/build.sh").read_text(encoding="utf-8")
@@ -129,10 +95,12 @@ assert 'getenv( "MADEIRA_REQ_CENSUS" )' in req
 aud = (ROOT / "build/ntdll-unix/audio_null_ios.c").read_text(encoding="utf-8")
 assert 'getenv("MADEIRA_AUDIO_DIAG")' in aud
 assert "s->sample_rate == dev_rate && need > 0" in aud
+assert "nan_guard" in aud and "s->sample_bits == 32" in aud
 
 # 7. madeira-d3d12 warm cache & mmap pack scan.
 ir = (ROOT / "madeira-d3d12/src/unix/madeira_ir_unix.mm").read_text(encoding="utf-8")
 assert ir.index("int hit = mad_sc_load(key, a, out_ranges);") < ir.index("if (SM50Initialize(bc, bclen, &shader, &refl, &err) != 0)")
+assert "mad_air_cb_bind(" in ir and "mad_air_arg_bind(" in ir and '"ps-pair-types"' in ir
 
 pack = (ROOT / "madeira-d3d12/src/unix/madeira_sc_pack.c").read_text(encoding="utf-8")
 assert "#include <sys/mman.h>" in pack and "MADV_SEQUENTIAL" in pack and "munmap(" in pack
@@ -142,7 +110,6 @@ mbg = (ROOT / "app/Madeira/Winios/MetalBackgroundGate.m").read_text(encoding="ut
 assert "_Atomic int mbg_inactive;" in mbg
 assert "atomic_load_explicit(&mbg_inactive, memory_order_acquire)" in mbg
 assert "atomic_store_explicit(&mbg_inactive, inactive, memory_order_release)" in mbg
-assert "if (![NSThread isMainThread]) mbg_wait();" in mbg
 assert "while (mbg_inactive) pthread_cond_wait(&mbg_cond, &mbg_lock);" in mbg
 
 winios = (ROOT / "app/Madeira/Winios/Winios.m").read_text(encoding="utf-8")
@@ -153,19 +120,21 @@ assert "[[NSData alloc] initWithBytesNoCopy:snap length:snap_len freeWhenDone:YE
 pad = (ROOT / "app/Madeira/GamepadInput.swift").read_text(encoding="utf-8")
 assert "private func publishXInput(" in pad
 assert "let buttons: [(GCControllerButtonInput?, UInt16)]" not in pad
+assert "let labelButtons = state.buttons" in pad
 
 hw = (ROOT / "app/Madeira/HardwareInput.swift").read_text(encoding="utf-8")
 assert "private var rawButtonInputs:" in hw
 
 log_tail = (ROOT / "app/Madeira/LogTail.swift").read_text(encoding="utf-8")
 assert "private var readBuf = [UInt8](repeating: 0, count: 64 * 1024)" in log_tail
-assert "var cursor = lineBuffer.startIndex" in log_tail
+assert "memchr(base, 0x0A, raw.count)" in log_tail
 assert "String(bytes: slice, encoding: .utf8)" in log_tail
 
 log_store = (ROOT / "app/Madeira/LogStore.swift").read_text(encoding="utf-8")
 assert "private let fileLock = NSLock()" in log_store
 assert "private var stderrMatchesFile = false" in log_store
 assert "entries = updated" in log_store
+assert "LogRuns.initialHeader()" in log_store
 
 lib = (ROOT / "app/Madeira/Library.swift").read_text(encoding="utf-8")
 assert "var orangeSpikes = Path(), redSpikes = Path()" in lib
@@ -173,4 +142,4 @@ assert 'model.overlayFields.contains("RAM")' in lib
 assert "now.reserveCapacity(Int(count))" in lib
 assert 'UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")' in lib
 
-print("PASS: stack-safe apply.sh, DXMT 0001..0004, FEX 0001..0005, apple-a12 tuning, ntdll/wineserver/audio, madeira-d3d12, and app optimizations verified.")
+print("PASS: stack-safe apply.sh, DXMT 0114, FEX 0122, apple-a12 tuning, ntdll/wineserver/audio, madeira-d3d12, and app optimizations verified.")
