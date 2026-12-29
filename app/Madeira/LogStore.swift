@@ -1,6 +1,6 @@
 import Foundation
 import SwiftUI
-import Darwin.C.malloc
+import Darwin
 
 /// (launch-logs) What Madeira does at its start with the log of the session before: summarize it, look for a fix, and
 /// make the zips the team gets. None of it is needed to show the library, and iOS ends an app whose first screen takes

@@ -119,17 +119,22 @@ index 83c091c7b..76578c4e0 100644
      }
    };
  
-@@ -1090,6 +1104,20 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+@@ -1090,6 +1104,25 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
  
  }
  
-+bool InvalidationTracker::IntersectsRWX(uint64_t Address, uint64_t Size) const {
++bool InvalidationTracker::IntersectsRWX(uint64_t Address, uint64_t Size) {
 +  if (!Size) {
 +    return false;
 +  }
-+  const uint64_t Start = FEXCore::AlignDown(Address, FEXCore::Utils::FEX_PAGE_SIZE);
++  const uint64_t Start = Address & MADEIRA_TRAP_PAGE_MASK;
 +  const uint64_t End = Address + Size;
-+  const uint64_t AlignedEnd = End > Address ? FEXCore::AlignUp(End, FEXCore::Utils::FEX_PAGE_SIZE) : ~uint64_t {0};
++  const uint64_t AlignedEnd = (End > Address && End <= ~uint64_t {0} - (MADEIRA_TRAP_PAGE_SIZE - 1))
++                                ? ((End + MADEIRA_TRAP_PAGE_SIZE - 1) & MADEIRA_TRAP_PAGE_MASK)
++                                : ~uint64_t {0};
++  if (IntervalsLock.HeldByThisThread()) {
++    return true;
++  }
 +  std::shared_lock Lock(IntervalsLock);
 +  if (RWXIntervals.Empty()) {
 +    return false;
@@ -149,7 +154,7 @@ index c87cc0416..b39051bcc 100644
    bool IsHotSMCPage(uint64_t Address) const;
  
 +  // Fast shared-lock pre-check so non-RWX NtReadFile calls skip CodeInvalidationMutex/ThreadCreationMutex.
-+  bool IntersectsRWX(uint64_t Address, uint64_t Size) const;
++  bool IntersectsRWX(uint64_t Address, uint64_t Size);
 +
    // Unprotects any RWX intervals in the input interval and invalidates code
    // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.

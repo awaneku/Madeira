@@ -66,7 +66,7 @@ for needle in (
     assert needle in p122_fex, f"fex patch 0122 missing {needle!r}"
 
 p123_fex = check_lf_only(ROOT / "build/fex-patches/0123-ios-sweep-gate-qos.patch")
-for needle in ("GetThreadPriority", "SetThreadPriority", "Boosted"):
+for needle in ("NtQueryInformationThread", "NtSetInformationThread", "Boosted"):
     assert needle in p123_fex, f"fex patch 0123 missing {needle!r}"
 
 # 4. Apple Silicon CPU tuning flags in FEX and native runtime build scripts.
