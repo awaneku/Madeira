@@ -202,6 +202,56 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'only for i386'):
             targets.targets('arm64ec', names)
 
+    def test_cross_host_aarch64_programs_enable_target_arch_and_restore_makefiles(self):
+        spec = importlib.util.spec_from_file_location('targets', ROOT / 'build/windows-runtime/targets.py')
+        targets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(targets)
+        targets.ROOT = self.root
+        src_mk = self.write('wine/programs/conhost/Makefile.in',
+                            b'MODULE = conhost.exe\nENABLE_ARCHS = $(HOST_ARCH)\n')
+        original = src_mk.read_bytes()
+        original_mtime_ns = src_mk.stat().st_mtime_ns - 5_000_000_000
+        os.utime(src_mk, ns=(src_mk.stat().st_atime_ns, original_mtime_ns))
+        self.write('wine/build-macos/Makefile', b'HOST_ARCH = x86_64\n')
+        trace = self.root / 'trace.log'
+        config_status = self.write('wine/build-macos/config.status', f'''#!/bin/sh
+set -eu
+test "$*" = "Makefile"
+grep -qx 'ENABLE_ARCHS = \\$(HOST_ARCH) aarch64' "{src_mk}"
+echo config.status >> "{trace}"
+'''.encode())
+        config_status.chmod(0o755)
+        make = self.write('bin/make', f'''#!/bin/sh
+set -eu
+grep -qx 'ENABLE_ARCHS = \\$(HOST_ARCH) aarch64' "{src_mk}"
+echo make >> "{trace}"
+if [ "${{FAIL_MAKE:-0}}" = 1 ]; then exit 42; fi
+out="{self.root}/wine/build-macos/programs/conhost/aarch64-windows/conhost.exe"
+mkdir -p "$(dirname "$out")"
+printf 'conhost-pe' > "$out"
+'''.encode())
+        make.chmod(0o755)
+        strip = self.write(
+            'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/aarch64-w64-mingw32-strip',
+            b'#!/bin/sh\nexit 0\n',
+        )
+        strip.chmod(0o755)
+        selected = targets.targets('aarch64', {'conhost.exe'})
+        self.assertEqual(selected, [('programs/conhost/aarch64-windows/conhost.exe', 'conhost.exe', 'conhost')])
+        env = dict(os.environ, PATH=str(make.parent) + os.pathsep + os.environ['PATH'])
+        with patch.dict(os.environ, env, clear=True):
+            targets.install('aarch64', selected)
+        self.assertEqual(trace.read_text().splitlines(), ['config.status', 'make'])
+        self.assertEqual((self.root / 'app/Madeira/aarch64-windows/conhost.exe').read_bytes(), b'conhost-pe')
+        self.assertEqual(src_mk.read_bytes(), original)
+        self.assertEqual(src_mk.stat().st_mtime_ns, original_mtime_ns)
+        with patch.dict(os.environ, dict(env, FAIL_MAKE='1'), clear=True):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                targets.install('aarch64', selected)
+        self.assertEqual(ctx.exception.returncode, 42)
+        self.assertEqual(src_mk.read_bytes(), original)
+        self.assertEqual(src_mk.stat().st_mtime_ns, original_mtime_ns)
+
     def test_cache_round_trip_and_dock_ownership(self):
         snapshots = self.snapshots()
         self.assertNotIn('arm64ec-windows/dockhost.exe', snapshots['windows']['files'])

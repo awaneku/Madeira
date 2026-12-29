@@ -65,8 +65,40 @@ def targets(arch, names=None):
 
 def install(arch, selected):
     build = ROOT / 'wine/build-macos'
-    subprocess.run(['make', '-C', str(build), '-j' + os.environ.get('JOBS', '8'),
-                    *(target for target, _, _ in selected)], check=True)
+    makefile_path = build / 'Makefile'
+    host_arch = None
+    if makefile_path.is_file():
+        match = re.search(r'^HOST_ARCH\s*=\s*(\S+)', makefile_path.read_text(), re.M)
+        host_arch = match[1] if match else None
+    backups = []
+    try:
+        if host_arch != arch:
+            for target, _, directory in selected:
+                category = target.split('/', 1)[0]
+                src_mk = ROOT / 'wine' / category / directory / 'Makefile.in'
+                if not src_mk.is_file():
+                    continue
+                original = src_mk.read_bytes()
+                text = original.decode('utf-8')
+                updated, count = re.subn(
+                    r'^(ENABLE_ARCHS\s*=\s*.*\$\(HOST_ARCH\).*)$',
+                    lambda m: m[1] if arch in m[1].split() else f'{m[1].rstrip()} {arch}',
+                    text,
+                    count=1,
+                    flags=re.M,
+                )
+                if count and updated != text:
+                    st = src_mk.stat()
+                    backups.append((src_mk, original, st.st_atime_ns, st.st_mtime_ns))
+                    src_mk.write_bytes(updated.encode('utf-8'))
+            if backups and (build / 'config.status').is_file():
+                subprocess.run(['./config.status', 'Makefile'], cwd=str(build), check=True)
+        subprocess.run(['make', '-C', str(build), '-j' + os.environ.get('JOBS', '8'),
+                        *(target for target, _, _ in selected)], check=True)
+    finally:
+        for src_mk, original, atime_ns, mtime_ns in backups:
+            src_mk.write_bytes(original)
+            os.utime(src_mk, ns=(atime_ns, mtime_ns))
     strip = ROOT / 'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/aarch64-w64-mingw32-strip'
     for target, name, _ in selected:
         dest = ROOT / f'app/Madeira/{arch}-windows' / name
