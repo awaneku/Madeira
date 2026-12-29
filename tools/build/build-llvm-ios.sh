@@ -2,9 +2,18 @@
 set -euo pipefail
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
+COMPILE_JOBS="$JOBS"
+NICE_CMD=()
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  command -v nice >/dev/null && NICE_CMD=(nice -n 10)
+  if [[ "$(uname -m)" == x86_64 && "$COMPILE_JOBS" -gt 1 ]]; then
+    COMPILE_JOBS=$(( COMPILE_JOBS > 3 ? 3 : COMPILE_JOBS - 1 ))
+  fi
+fi
 SRC="$ROOT/toolchains/llvm-project"
 HOST="$ROOT/toolchains/llvm-host-build"
 IOS="$ROOT/toolchains/llvm-ios-build"
+TBLGEN="$ROOT/toolchains/llvm-tblgen"
 TAG=llvmorg-15.0.7
 
 # CI restores archives and headers, not the LLVM Git checkout.
@@ -39,15 +48,23 @@ if 'MATCHES "Darwin|iOS"' not in s:
     p.write_text(s.replace(old, 'MATCHES "Darwin|iOS"'))
 PY
 
-if [[ ! -x "$HOST/bin/llvm-tblgen" ]]; then
-  cmake -S "$SRC/llvm" -B "$HOST" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DLLVM_INCLUDE_TESTS=OFF \
-    -DLLVM_INCLUDE_EXAMPLES=OFF \
-    -DLLVM_INCLUDE_BENCHMARKS=OFF \
-    -DLLVM_ENABLE_TERMINFO=OFF \
-    -DLLVM_ENABLE_ZLIB=OFF
-  cmake --build "$HOST" --target llvm-tblgen --parallel "$JOBS"
+if [[ ! -x "$TBLGEN" ]]; then
+  if [[ ! -x "$HOST/bin/llvm-tblgen" ]]; then
+    cmake -S "$SRC/llvm" -B "$HOST" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DLLVM_INCLUDE_TESTS=OFF \
+      -DLLVM_INCLUDE_EXAMPLES=OFF \
+      -DLLVM_INCLUDE_BENCHMARKS=OFF \
+      -DLLVM_ENABLE_TERMINFO=OFF \
+      -DLLVM_ENABLE_ZLIB=OFF \
+      -DLLVM_ENABLE_ZSTD=OFF \
+      -DLLVM_ENABLE_LIBXML2=OFF \
+      -DLLVM_ENABLE_LIBEDIT=OFF \
+      -DLLVM_ENABLE_BACKTRACES=OFF
+    ${NICE_CMD[@]+"${NICE_CMD[@]}"} cmake --build "$HOST" --target llvm-tblgen --parallel "$COMPILE_JOBS"
+  fi
+  cp "$HOST/bin/llvm-tblgen" "$TBLGEN"
+  rm -rf "$HOST"
 fi
 
 cmake -S "$SRC/llvm" -B "$IOS" -G Ninja \
@@ -56,7 +73,8 @@ cmake -S "$SRC/llvm" -B "$IOS" -G Ninja \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
   -DCMAKE_BUILD_TYPE=Release \
-  -DLLVM_TABLEGEN="$HOST/bin/llvm-tblgen" \
+  -DLLVM_TABLEGEN="$TBLGEN" \
+  -DLLVM_PARALLEL_COMPILE_JOBS="$COMPILE_JOBS" \
   -DLLVM_BUILD_UTILS=OFF \
   -DLLVM_BUILD_TOOLS=OFF \
   -DLLVM_INCLUDE_TOOLS=OFF \
@@ -65,9 +83,25 @@ cmake -S "$SRC/llvm" -B "$IOS" -G Ninja \
   -DLLVM_INCLUDE_BENCHMARKS=OFF \
   -DLLVM_ENABLE_TERMINFO=OFF \
   -DLLVM_ENABLE_ZLIB=OFF \
+  -DLLVM_ENABLE_ZSTD=OFF \
+  -DLLVM_ENABLE_LIBXML2=OFF \
+  -DLLVM_ENABLE_LIBEDIT=OFF \
+  -DLLVM_ENABLE_BACKTRACES=OFF \
   -DLLVM_TARGETS_TO_BUILD=""
 
-cmake --build "$IOS" --parallel "$JOBS"
+# Exact static library set required by dxmt/src/airconv/meson.build (llvm_deps) and madeira_ags.cpp.
+LLVM_LIBS=(
+  LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo
+  LLVMInstrumentation LLVMVectorize LLVMLinker LLVMIRReader LLVMAsmParser
+  LLVMFrontendOpenMP LLVMScalarOpts LLVMInstCombine LLVMAggressiveInstCombine
+  LLVMTransformUtils LLVMBitWriter LLVMAnalysis LLVMProfileData LLVMSymbolize
+  LLVMDebugInfoPDB LLVMDebugInfoMSF LLVMDebugInfoDWARF LLVMObject LLVMTextAPI
+  LLVMMCParser LLVMMC LLVMDebugInfoCodeView LLVMBitReader LLVMCore
+  LLVMRemarks LLVMBitstreamReader LLVMBinaryFormat LLVMSupport LLVMDemangle
+)
+
+${NICE_CMD[@]+"${NICE_CMD[@]}"} cmake --build "$IOS" --parallel "$COMPILE_JOBS" --target "${LLVM_LIBS[@]}"
+find "$IOS" -name '*.o' -delete 2>/dev/null || true
 compgen -G "$IOS/lib/libLLVM*.a" >/dev/null || {
   echo "ERROR: LLVM iOS build produced no static LLVM libraries" >&2
   exit 1

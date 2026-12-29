@@ -8134,7 +8134,7 @@ struct LibraryMetrics: View {
                 applyGPUMeter()
                 jitPool = JITPoolMeter.current
             }
-            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_total_enable(SessionSummary.gpuMeterWanted ? 1 : 0) }
+            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; SessionSummary.overlayGPUMeterWanted = false; SessionSummary.syncGPUMeter() }
             .onChange(of: model.overlayFields) { _, _ in
                 UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")
                 applyGPUMeter()
@@ -8191,7 +8191,8 @@ struct LibraryMetrics: View {
     /// ml1174: command buffers get a GPU-time handler only while GPU is shown.
     private func applyGPUMeter() {
         // (summary-speed) on as well while the session summary reads it
-        madeira_gpu_total_enable((model.overlayFields.contains("GPU") && !ObeliskLinuxSession.shared.isGameSession) || SessionSummary.gpuMeterWanted ? 1 : 0)
+        SessionSummary.overlayGPUMeterWanted = model.overlayFields.contains("GPU") && !ObeliskLinuxSession.shared.isGameSession
+        SessionSummary.syncGPUMeter()
         lastGPUBusy = madeira_gpu_total_busy_seconds(); lastGPUBuffers = madeira_gpu_total_cmdbufs(); gpu = -1
         gpuWait = 0; gpuWaitFrames = 0
     }

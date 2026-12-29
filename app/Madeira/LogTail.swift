@@ -101,7 +101,7 @@ final class LogTail {
         // misses appends across processes (Wine writes the file, we read it)
         guard pollTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        t.schedule(deadline: .now() + 0.25, repeating: .milliseconds(250), leeway: .milliseconds(50))
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.reopenIfReplaced()
@@ -113,6 +113,7 @@ final class LogTail {
 
     /// (hunt-log-files) Clear Log puts a new file at the path: the rest of the old one is read, then the new one is followed.
     private func reopenIfReplaced() {
+        if displayPaused && pausedTicks < 3 { return }
         var now = stat(), mine = stat()
         guard Self.followsPath, fd >= 0, stat(path, &now) == 0, fstat(fd, &mine) == 0,
               now.st_ino != mine.st_ino || now.st_dev != mine.st_dev else { return }

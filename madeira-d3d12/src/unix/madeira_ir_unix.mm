@@ -25,6 +25,7 @@
 #include <time.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1640,12 +1641,12 @@ static void mad_dxc_store(uint64_t key, const void *blob, size_t len)
 #define MAD_DXC_SLOTS 8
 static struct { uint64_t key, check, seq; void *blob; size_t len; } g_dxc_slots[MAD_DXC_SLOTS];
 static uint64_t g_dxc_slot_seq;
-static pthread_mutex_t g_dxc_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static os_unfair_lock g_dxc_slot_lock = OS_UNFAIR_LOCK_INIT;
 
 static void *mad_dxc_slot_take(uint64_t key, uint64_t check, size_t *len)
 {
     void *blob = NULL;
-    pthread_mutex_lock(&g_dxc_slot_lock);
+    os_unfair_lock_lock(&g_dxc_slot_lock);
     for (int i = 0; i < MAD_DXC_SLOTS; i++) {
         if (g_dxc_slots[i].blob && g_dxc_slots[i].key == key && g_dxc_slots[i].check == check) {
             blob = g_dxc_slots[i].blob; *len = g_dxc_slots[i].len;
@@ -1653,7 +1654,7 @@ static void *mad_dxc_slot_take(uint64_t key, uint64_t check, size_t *len)
             break;
         }
     }
-    pthread_mutex_unlock(&g_dxc_slot_lock);
+    os_unfair_lock_unlock(&g_dxc_slot_lock);
     return blob;
 }
 
@@ -1662,7 +1663,7 @@ static void mad_dxc_slot_put(uint64_t key, uint64_t check, void *blob, size_t le
 {
     void *old = NULL;
     int pick = 0;
-    pthread_mutex_lock(&g_dxc_slot_lock);
+    os_unfair_lock_lock(&g_dxc_slot_lock);
     for (int i = 0; i < MAD_DXC_SLOTS; i++) {
         if (!g_dxc_slots[i].blob) { pick = i; break; }
         if (g_dxc_slots[i].seq < g_dxc_slots[pick].seq) pick = i;
@@ -1671,7 +1672,7 @@ static void mad_dxc_slot_put(uint64_t key, uint64_t check, void *blob, size_t le
     g_dxc_slots[pick].key = key; g_dxc_slots[pick].check = check;
     g_dxc_slots[pick].blob = blob; g_dxc_slots[pick].len = len;
     g_dxc_slots[pick].seq = ++g_dxc_slot_seq;
-    pthread_mutex_unlock(&g_dxc_slot_lock);
+    os_unfair_lock_unlock(&g_dxc_slot_lock);
     free(old);
 }
 

@@ -385,6 +385,7 @@ final class ThermalPacing: ObservableObject {
     private static let noticeSeconds = 12.0
 
     private var timer: Timer?
+    private var thermalObserver: NSObjectProtocol?
     private var restoreMode: Int32?
     private var ourMode: Int32 = -1
     private var handsOff = false            // the player chose a cap this session
@@ -402,9 +403,12 @@ final class ThermalPacing: ObservableObject {
         handsOff = false; hold = HeatHold(); power = PowerNoticeRule(); alwaysState = nil; lowPowerLogged = nil; ecoLogged = false
         lastFrames = madeira_shown_frame_count(); lastTickNS = SessionSummary.nowNS()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = 0.1
+        t.tolerance = 0.15
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.tick() }
     }
 
     /// From a session's end. Any thread: a late hop never stops the next session's timer.
@@ -416,6 +420,7 @@ final class ThermalPacing: ObservableObject {
 
     private func stop() {
         timer?.invalidate(); timer = nil
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver); self.thermalObserver = nil }
         restoreMode = nil; ourMode = -1
         notice = nil; heldFPS = nil
     }

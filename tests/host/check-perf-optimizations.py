@@ -118,14 +118,19 @@ assert "s->sample_rate == dev_rate && need > 0" in aud
 assert "nan_guard" in aud and "s->sample_bits == 32" in aud
 assert "static _Atomic int qpc_on = -1;" in aud
 
-# 7. madeira-d3d12 warm cache, mmap pack scan, TTAS spinlocks, and subjob freelist.
+# 7. madeira-d3d12 warm cache, mmap pack scan, TTAS spinlocks, subjob freelist/batching, shader scratch pool, and unfair lock.
 d3d = (ROOT / "madeira-d3d12/src/pe/madeira_d3d12.c").read_text(encoding="utf-8")
 assert "mad_subjob_alloc(" in d3d and "mad_subjob_free(" in d3d
+assert "g_sc_scratch[MAD_SC_SCRATCH_SLOTS]" in d3d and "++batch < 16" in d3d
 assert "g_cbmeta_lock || InterlockedCompareExchange(&g_cbmeta_lock, 1, 0)" in d3d
 assert "g_perf_lock || InterlockedCompareExchange(&g_perf_lock, 1, 0)" in d3d
 ir = (ROOT / "madeira-d3d12/src/unix/madeira_ir_unix.mm").read_text(encoding="utf-8")
 assert ir.index("int hit = mad_sc_load(key, a, out_ranges);") < ir.index("if (SM50Initialize(bc, bclen, &shader, &refl, &err) != 0)")
 assert "mad_air_cb_bind(" in ir and "mad_air_arg_bind(" in ir and '"ps-pair-types"' in ir
+assert "os_unfair_lock g_dxc_slot_lock = OS_UNFAIR_LOCK_INIT;" in ir
+
+llvm_sh = (ROOT / "tools/build/build-llvm-ios.sh").read_text(encoding="utf-8")
+assert "LLVM_LIBS=(" in llvm_sh and "LLVM_PARALLEL_COMPILE_JOBS" in llvm_sh and 'rm -rf "$HOST"' in llvm_sh
 
 pack = (ROOT / "madeira-d3d12/src/unix/madeira_sc_pack.c").read_text(encoding="utf-8")
 assert "#include <sys/mman.h>" in pack and "MADV_SEQUENTIAL" in pack and "munmap(" in pack
@@ -156,6 +161,11 @@ log_tail = (ROOT / "app/Madeira/LogTail.swift").read_text(encoding="utf-8")
 assert "private var readBuf = [UInt8](repeating: 0, count: 64 * 1024)" in log_tail
 assert "memchr(base, 0x0A, raw.count)" in log_tail
 assert "String(bytes: slice, encoding: .utf8)" in log_tail
+assert "leeway: .milliseconds(50)" in log_tail
+assert "if displayPaused && pausedTicks < 3 { return }" in log_tail
+
+sess = (ROOT / "app/Madeira/SessionSummary.swift").read_text(encoding="utf-8")
+assert "static var overlayGPUMeterWanted = false" in sess and "static func syncGPUMeter()" in sess
 
 log_store = (ROOT / "app/Madeira/LogStore.swift").read_text(encoding="utf-8")
 assert "private let fileLock = NSLock()" in log_store
@@ -169,6 +179,7 @@ assert "UIApplication.didReceiveMemoryWarningNotification" in covers
 
 fps_ov = (ROOT / "app/Madeira/FPSOverlay.swift").read_text(encoding="utf-8")
 assert "guard visible else {" in fps_ov and "appInBackground" in fps_ov
+assert "ProcessInfo.thermalStateDidChangeNotification" in fps_ov
 
 lib = (ROOT / "app/Madeira/Library.swift").read_text(encoding="utf-8")
 assert "var orangeSpikes = Path(), redSpikes = Path()" in lib

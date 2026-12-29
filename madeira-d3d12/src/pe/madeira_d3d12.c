@@ -12805,8 +12805,8 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
     mad_eco_prio_self(0);   /* eco-prio (opt-in) */
     for (;;) {
         struct mad_subjob *j;
-        LARGE_INTEGER t0, t1;
         obj_handle_t pool;
+        unsigned batch = 0;
         EnterCriticalSection(&q->sub_lock);
         while (!q->sub_head && !q->sub_quit) SleepConditionVariableCS(&q->sub_work, &q->sub_lock, INFINITE);
         if (!q->sub_head) { LeaveCriticalSection(&q->sub_lock); return 0; }
@@ -12814,58 +12814,80 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
         q->sub_busy = 1;
         LeaveCriticalSection(&q->sub_lock);
 
-        QueryPerformanceCounter(&t0);
         pool = NSAutoreleasePool_alloc_init();
-        q->diag_since = mad_tick(); q->diag_step = 0; q->diag_job = j->kind;   /* [swap-diag] */
-        switch (j->kind) {
-        case MAD_SUB_ECL: {
-            UINT i;
-            mad_ecl_run((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists);
-            for (i = 0; i < j->count; i++) {
-                InterlockedDecrement(&j->lists[i]->inflight);
-                list_Release((ID3D12GraphicsCommandList *)j->lists[i]);
-            }
-            break;
-        }
-        case MAD_SUB_SIGNAL:
-            mad_signal_run(q, j->fence, j->value);
-            ID3D12Fence_Release(j->fence);
-            break;
-        case MAD_SUB_WAIT:
-            mad_device_flush_all(q->device);   /* as queue_Wait did: a CPU-side or other-path signal may sit in an open buffer */
-            mad_wait_committed((struct mad_fence *)j->fence, j->value);
-            mad_queue_note_wait(q, (struct mad_fence *)j->fence, j->value);   /* d3d12-cross-wait */
-            ID3D12Fence_Release(j->fence);
-            break;
-        case MAD_SUB_PRESENT:   /* ml1121 */
-            mad_present_run(j->swap, j->index);
-            EnterCriticalSection(&q->sub_lock);
-            q->sub_presents--;
-            WakeAllConditionVariable(&q->sub_presented);
-            LeaveCriticalSection(&q->sub_lock);
-            break;
-        }
-        q->diag_job = 0; q->diag_step = 0;   /* [swap-diag] */
-        {   /* ml1128: per-kind elapsed, and the pool drain on its own */
-            LONG64 tk = mad_qpc(), d = tk - t0.QuadPart;
+        while (j) {
+            LARGE_INTEGER t0, t1;
+            int is_present = (j->kind == MAD_SUB_PRESENT);
+            struct mad_subjob *to_free = NULL;
+            QueryPerformanceCounter(&t0);
+            q->diag_since = mad_tick(); q->diag_step = 0; q->diag_job = j->kind;   /* [swap-diag] */
             switch (j->kind) {
-            case MAD_SUB_ECL: InterlockedIncrement64(&g_xp.n_ecl); InterlockedExchangeAdd64(&g_xp.t_ecl, d); break;
-            case MAD_SUB_SIGNAL: InterlockedIncrement64(&g_xp.n_sig); InterlockedExchangeAdd64(&g_xp.t_sig, d); break;
-            case MAD_SUB_WAIT: InterlockedIncrement64(&g_xp.n_wait); InterlockedExchangeAdd64(&g_xp.t_wait, d); break;
-            case MAD_SUB_PRESENT: InterlockedIncrement64(&g_xp.pres_done); InterlockedExchangeAdd64(&g_xp.t_prs, d); break;
+            case MAD_SUB_ECL: {
+                UINT i;
+                mad_ecl_run((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists);
+                for (i = 0; i < j->count; i++) {
+                    InterlockedDecrement(&j->lists[i]->inflight);
+                    list_Release((ID3D12GraphicsCommandList *)j->lists[i]);
+                }
+                break;
             }
-            if (pool) NSObject_release(pool);
-            InterlockedExchangeAdd64(&g_xp.t_pool, mad_qpc() - tk);
-        }
-        QueryPerformanceCounter(&t1);
-        InterlockedExchangeAdd64(&g_perf_worker_ticks, t1.QuadPart - t0.QuadPart);
-        InterlockedIncrement(&g_perf_jobs);
-        mad_subjob_free(q, j);
+            case MAD_SUB_SIGNAL:
+                mad_signal_run(q, j->fence, j->value);
+                ID3D12Fence_Release(j->fence);
+                break;
+            case MAD_SUB_WAIT:
+                mad_device_flush_all(q->device);   /* as queue_Wait did: a CPU-side or other-path signal may sit in an open buffer */
+                mad_wait_committed((struct mad_fence *)j->fence, j->value);
+                mad_queue_note_wait(q, (struct mad_fence *)j->fence, j->value);   /* d3d12-cross-wait */
+                ID3D12Fence_Release(j->fence);
+                break;
+            case MAD_SUB_PRESENT:   /* ml1121 */
+                mad_present_run(j->swap, j->index);
+                EnterCriticalSection(&q->sub_lock);
+                q->sub_presents--;
+                WakeAllConditionVariable(&q->sub_presented);
+                LeaveCriticalSection(&q->sub_lock);
+                break;
+            }
+            q->diag_job = 0; q->diag_step = 0;   /* [swap-diag] */
+            {   /* ml1128: per-kind elapsed */
+                LONG64 tk = mad_qpc(), d = tk - t0.QuadPart;
+                switch (j->kind) {
+                case MAD_SUB_ECL: InterlockedIncrement64(&g_xp.n_ecl); InterlockedExchangeAdd64(&g_xp.t_ecl, d); break;
+                case MAD_SUB_SIGNAL: InterlockedIncrement64(&g_xp.n_sig); InterlockedExchangeAdd64(&g_xp.t_sig, d); break;
+                case MAD_SUB_WAIT: InterlockedIncrement64(&g_xp.n_wait); InterlockedExchangeAdd64(&g_xp.t_wait, d); break;
+                case MAD_SUB_PRESENT: InterlockedIncrement64(&g_xp.pres_done); InterlockedExchangeAdd64(&g_xp.t_prs, d); break;
+                }
+            }
+            QueryPerformanceCounter(&t1);
+            InterlockedExchangeAdd64(&g_perf_worker_ticks, t1.QuadPart - t0.QuadPart);
+            InterlockedIncrement(&g_perf_jobs);
 
-        EnterCriticalSection(&q->sub_lock);
-        q->sub_busy = 0;
-        if (!q->sub_head) WakeAllConditionVariable(&q->sub_idle);
-        LeaveCriticalSection(&q->sub_lock);
+            EnterCriticalSection(&q->sub_lock);
+            if (j->pooled && q->sub_nfree < MAD_SUBJOB_POOL_MAX) {
+                j->next = q->sub_free;
+                q->sub_free = j;
+                q->sub_nfree++;
+            } else {
+                to_free = j;
+            }
+            if (!is_present && ++batch < 16 && q->sub_head) {
+                j = q->sub_head; q->sub_head = j->next; if (!q->sub_head) q->sub_tail = NULL;
+                LeaveCriticalSection(&q->sub_lock);
+                if (to_free) free(to_free);
+                continue;
+            }
+            j = NULL;
+            q->sub_busy = 0;
+            if (!q->sub_head) WakeAllConditionVariable(&q->sub_idle);
+            LeaveCriticalSection(&q->sub_lock);
+            if (to_free) free(to_free);
+        }
+        if (pool) {
+            LONG64 tp = mad_qpc();
+            NSObject_release(pool);
+            InterlockedExchangeAdd64(&g_xp.t_pool, mad_qpc() - tp);
+        }
     }
 }
 /* Everything enqueued on q so far has been replayed. Called only from API
@@ -20017,16 +20039,56 @@ static void mad_ir_convert_guarded(struct madeira_ir_convert_args *a) {
  * its answer, as the sizing call's own conversion would have), 0 to take the
  * plain path. */
 #define MAD_SC_VSIN_CAP 64
+#define MAD_SC_SCRATCH_SLOTS 4
+#define MAD_SC_SCRATCH_MAX_CAP (16u << 20)
+static struct mad_sc_scratch {
+    volatile LONG in_use;
+    unsigned char *buf, *buf2;
+    SIZE_T cap;
+    struct madeira_ir_vs_input *vsin;
+    struct madeira_ir_loc *locs;
+} g_sc_scratch[MAD_SC_SCRATCH_SLOTS];
 static int mad_sc_convert_full(struct madeira_ir_convert_args *a, const UINT64 key[2]) {
     struct madeira_ir_convert_args b = *a;
     SIZE_T cap = (SIZE_T)(4u << 20) + (SIZE_T)a->dxil_len * 4, total = 0;
-    unsigned char *buf = malloc(cap), *buf2 = a->layout ? malloc(256u << 10) : NULL, *blob = NULL;
-    struct madeira_ir_vs_input *vsin = calloc(MAD_SC_VSIN_CAP, sizeof *vsin);
-    struct madeira_ir_loc *locs = calloc(MAD_LOC_MAX, sizeof *locs);
+    unsigned char *buf = NULL, *buf2 = NULL, *blob = NULL;
+    struct madeira_ir_vs_input *vsin = NULL;
+    struct madeira_ir_loc *locs = NULL;
+    struct mad_sc_scratch *sc = NULL;
     char entry[MADEIRA_IR_ENTRY_MAX];
     struct mad_sc_memo *m = mad_sc_memo_get();
-    int ok = 0;
-    if (!m || !buf || !vsin || !locs || (a->layout && !buf2)) goto done;
+    int ok = 0, si;
+    if (!m) return 0;
+    if (cap <= MAD_SC_SCRATCH_MAX_CAP) {
+        for (si = 0; si < MAD_SC_SCRATCH_SLOTS; si++) {
+            if (InterlockedCompareExchange(&g_sc_scratch[si].in_use, 1, 0) == 0) {
+                sc = &g_sc_scratch[si];
+                break;
+            }
+        }
+    }
+    if (sc) {
+        if (sc->cap < cap) {
+            unsigned char *nb = realloc(sc->buf, cap);
+            if (!nb) goto done;
+            sc->buf = nb; sc->cap = cap;
+        }
+        buf = sc->buf;
+        if (a->layout) {
+            if (!sc->buf2 && !(sc->buf2 = malloc(256u << 10))) goto done;
+            buf2 = sc->buf2;
+        }
+        if (!sc->vsin && !(sc->vsin = calloc(MAD_SC_VSIN_CAP, sizeof *vsin))) goto done;
+        else memset(sc->vsin, 0, MAD_SC_VSIN_CAP * sizeof *vsin);
+        if (!sc->locs && !(sc->locs = calloc(MAD_LOC_MAX, sizeof *locs))) goto done;
+        else memset(sc->locs, 0, MAD_LOC_MAX * sizeof *locs);
+        vsin = sc->vsin; locs = sc->locs;
+    } else {
+        buf = malloc(cap); buf2 = a->layout ? malloc(256u << 10) : NULL;
+        vsin = calloc(MAD_SC_VSIN_CAP, sizeof *vsin);
+        locs = calloc(MAD_LOC_MAX, sizeof *locs);
+    }
+    if (!buf || !vsin || !locs || (a->layout && !buf2)) goto done;
     b.out_buf = (uint64_t)(uintptr_t)buf; b.out_cap = cap;
     b.out_vs_inputs = (uint64_t)(uintptr_t)vsin; b.vs_input_cap = MAD_SC_VSIN_CAP;
     b.out_locs = (uint64_t)(uintptr_t)locs; b.loc_cap = MAD_LOC_MAX;
@@ -20035,9 +20097,21 @@ static int mad_sc_convert_full(struct madeira_ir_convert_args *a, const UINT64 k
     if (buf2) { b.out_buf2 = (uint64_t)(uintptr_t)buf2; b.out_cap2 = 256u << 10; }
     mad_ir_convert_guarded(&b);
     if (b.ret_status == MADEIRA_IR_BUFFER_TOO_SMALL && b.ret_len > cap && b.ret_len <= (256u << 20)) {
-        free(buf);   /* bigger than the guess: once more into the exact size */
         cap = (SIZE_T)b.ret_len;
-        if (!(buf = malloc(cap))) goto done;
+        if (sc) {
+            if (cap <= MAD_SC_SCRATCH_MAX_CAP) {
+                unsigned char *nb = realloc(sc->buf, cap);
+                if (!nb) goto done;
+                sc->buf = nb; sc->cap = cap; buf = nb;
+            } else {
+                buf = malloc(cap);
+                if (!buf) goto done;
+                /* oversized retry uses a temporary buffer outside the pool slot */
+            }
+        } else {
+            free(buf);   /* bigger than the guess: once more into the exact size */
+            if (!(buf = malloc(cap))) goto done;
+        }
         b.out_buf = (uint64_t)(uintptr_t)buf; b.out_cap = cap;
         mad_ir_convert_guarded(&b);
     }
@@ -20060,7 +20134,12 @@ static int mad_sc_convert_full(struct madeira_ir_convert_args *a, const UINT64 k
     mad_sc_stats();
     ok = 1;
 done:
-    free(buf); free(buf2); free(vsin); free(locs);
+    if (sc) {
+        if (buf && buf != sc->buf) free(buf);
+        InterlockedExchange(&sc->in_use, 0);
+    } else {
+        free(buf); free(buf2); free(vsin); free(locs);
+    }
     return ok;
 }
 /* madeira-bcd msc-fail-memo (madeira.cfg or the game's own file, off by

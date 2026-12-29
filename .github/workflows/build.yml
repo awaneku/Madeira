@@ -125,7 +125,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           command -v ninja >/dev/null || brew install ninja || true
-          tools/build/build-llvm-ios.sh
+          nice -n 10 tools/build/build-llvm-ios.sh
       - name: Retain LLVM outputs for this run
         continue-on-error: true
         uses: actions/upload-artifact@v4
@@ -248,6 +248,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         component: [dock, windows, moltenvk, zink, mesa-d3d12, vulkan-pe, kosmickrisp]
     env:
@@ -275,7 +276,7 @@ jobs:
           name: native-llvm-${{ needs.plan.outputs.sdk }}
           path: toolchains
       - name: Build or verify runtime component
-        run: python3 tools/build/runtime-components.py build '${{ matrix.component }}'
+        run: nice -n 10 python3 tools/build/runtime-components.py build '${{ matrix.component }}'
       # Each completed component survives a failure in another component or app.
       - uses: actions/upload-artifact@v4
         with:
@@ -441,7 +442,7 @@ jobs:
           path: .runtime-cache
           merge-multiple: true
       - name: Build IPA
-        run: tools/build-ipa.sh
+        run: nice -n 10 tools/build-ipa.sh
       - uses: actions/cache/save@v4
         with:
           key: ${{ steps.ipa-key.outputs.ipa }}

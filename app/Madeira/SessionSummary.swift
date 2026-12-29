@@ -39,6 +39,10 @@ final class SessionSummary {
     static var speedOn: Bool { MadeiraConfig.flag("MADEIRA_SUMMARY_SPEED") }
     /// (summary-speed) True while a session's summary reads the GPU meter: the overlay leaves the meter on then.
     static private(set) var gpuMeterWanted = false
+    static var overlayGPUMeterWanted = false
+    static func syncGPUMeter() {
+        madeira_gpu_total_enable((gpuMeterWanted || overlayGPUMeterWanted) ? 1 : 0)
+    }
     static let hitchLineMS = 250
     static let maxHitchLines = 60
     /// (hitch-long-frames) How far back the frame times are read: a frame that took up to this long gets its line.
@@ -196,7 +200,7 @@ final class SessionSummary {
         hitchLines = 0
         if speed {
             Self.gpuMeterWanted = true
-            madeira_gpu_total_enable(1)
+            Self.syncGPUMeter()
             resetGPUBaseline()
         }
         hangOn = MadeiraConfig.flag("MADEIRA_HANG_DUMP")
@@ -235,6 +239,7 @@ final class SessionSummary {
         // (summary-speed) The meter itself is left as it is: the overlay switches it by its own GPU field the next
         // time it appears, changes or goes, and with no game drawing no command buffer reaches it.
         Self.gpuMeterWanted = false
+        Self.syncGPUMeter()
         if log, tally.seconds > 0 { LogStore.shared.log(tally.line(title: title, final: true)) }
     }
 
