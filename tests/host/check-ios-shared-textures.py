@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify iOS shared textures/keyed mutex (DXMT pin + overlay 0114), Wine PE patches, NEON path, and pool-split auto-default."""
+"""Verify iOS shared textures/keyed mutex (DXMT pin + overlay 0115), Wine PE patches, NEON path, and pool-split auto-default."""
 from pathlib import Path
 import subprocess
 
@@ -13,10 +13,10 @@ assert not subprocess.check_output(["git", "-C", str(dxmt), "status", "--short"]
 tex_dev = (dxmt / "src/d3d11/d3d11_texture_device.cpp").read_text(encoding="utf-8")
 assert "ShareLocally()" in tex_dev and "KeyedMutex::createLocal" in tex_dev
 
-# Overlay 0114 applies cleanly via apply.sh, is idempotent, and reverts cleanly.
+# Overlay 0115 applies cleanly via apply.sh, is idempotent, and reverts cleanly.
 dxmt_apply = ROOT / "build/dxmt-patches/apply.sh"
-p114 = ROOT / "build/dxmt-patches/0114-ios-local-keyed-mutex-and-encode-fastpaths.patch"
-assert p114.is_file() and b"\r" not in p114.read_bytes()
+p115 = ROOT / "build/dxmt-patches/0115-ios-local-keyed-mutex-and-encode-fastpaths.patch"
+assert p115.is_file() and b"\r" not in p115.read_bytes()
 try:
     subprocess.run(["bash", str(dxmt_apply)], check=True)
     subprocess.run(["bash", str(dxmt_apply)], check=True)

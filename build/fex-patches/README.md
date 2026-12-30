@@ -127,6 +127,12 @@ patches onto it (or drop a patch the new pin already covers).
 
 0121 ow2-guest-view (guest-view protection and FCW hardware hint in the ARM64EC module; env.MADEIRA_VQ_GUEST_PROT; Madeira's own; source: fix ow2-guest-view/README.md)
 
-0122 ios-perf-untrap-coalesce-readfile-and-l1miss (fork overlay on FEX f4bdf5a5: queries 4 KB sub-pages of a 16 KB host page under one shared lock and coalesces equal-protection `NtProtectVirtualMemory` syscalls in `UntrapHostPage`; adds `InvalidationTracker::IntersectsRWX()` fast-reject before `ThreadCreationMutex`/`CodeInvalidationMutex` on `NtReadFile` / `BTCpuNotifyReadFile`; batches `IosL1Misses` via thread-local counter fetching every 256 misses; deduplicates `MarkGuestExecutableRange` per 16 KB host page in `CompileBlock`)
+0122 fallout76-smc-values (log only, on for Fallout 76; env.MADEIRA_FEX_SMC_VALUES; Madeira's own)
 
-0123 ios-sweep-gate-qos (fork overlay on FEX f4bdf5a5: temporarily boosts the sweeper thread priority to `THREAD_PRIORITY_HIGHEST` while `IosCodeBufferSweepGate` is raised in `CPUBackend.cpp` and restores it after lowering the gate, preventing JIT entry funnels from spin-burning behind a preempted sweeper)
+0123 ow2-section-parts (Overwatch protection code checked per instruction only where a byte is mapped twice; env.MADEIRA_FEX_SECTION_PARTS; Madeira's own)
+
+0124 ow2-watch (log only watch for Overwatch problem 304; env.MADEIRA_EC_EXIT_HINT_TRACE; Madeira's own)
+
+0125 ios-perf-untrap-coalesce-readfile-and-l1miss (fork overlay on FEX 2c82c74e: queries 4 KB sub-pages of a 16 KB host page under one shared lock and coalesces equal-protection `NtProtectVirtualMemory` syscalls in `UntrapHostPage`; adds `InvalidationTracker::IntersectsRWX()` fast-reject before `ThreadCreationMutex`/`CodeInvalidationMutex` on `NtReadFile` / `BTCpuNotifyReadFile`; batches `IosL1Misses` via thread-local counter fetching every 256 misses; deduplicates `MarkGuestExecutableRange` per 16 KB host page in `CompileBlock`)
+
+0126 ios-sweep-gate-qos (fork overlay on FEX 2c82c74e: temporarily boosts the sweeper thread priority to `THREAD_PRIORITY_HIGHEST` while `IosCodeBufferSweepGate` is raised in `CPUBackend.cpp` and restores it after lowering the gate, preventing JIT entry funnels from spin-burning behind a preempted sweeper)

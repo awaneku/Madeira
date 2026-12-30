@@ -14,13 +14,13 @@ R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$R/dxmt"
 shopt -s nullglob
 all_patches=("$R"/build/dxmt-patches/*.patch)
-# When the pinned DXMT commit holds 0001..0113 (.madeira-patches), apply/revert ONLY
-# overlay patches sorted strictly after 0113 so baked-in upstream commits are never reverted.
+# When the pinned DXMT commit holds 0001..0114 (.madeira-patches), apply/revert ONLY
+# overlay patches sorted strictly after 0114 so baked-in upstream commits are never reverted.
 if [ -f "$S/.madeira-patches" ]; then
     patches=()
     for p in ${all_patches[@]+"${all_patches[@]}"}; do
         base="$(basename "$p")"
-        if [[ "$base" > "0113-zzzz" ]]; then
+        if [[ "$base" > "0114-zzzz" ]]; then
             patches+=("$p")
         fi
     done

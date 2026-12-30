@@ -34,15 +34,15 @@ esac
 fexhash() { git -C "$F" rev-parse --short HEAD 2>/dev/null || echo unknown; }
 fail() { echo "fex-patches: $1 (FEX $(fexhash))" >&2; exit 1; }
 
-# The pinned FEX commit already holds 0001..0121 (its .madeira-patches file says so),
+# The pinned FEX commit already holds 0001..0124 (its .madeira-patches file says so),
 # except changes to rpmalloc (a submodule of FEX). Overlay patches sorted strictly
-# after 0121 are applied/checked/reverted on top of the pinned commit; 0001..0121 are
+# after 0124 are applied/checked/reverted on top of the pinned commit; 0001..0124 are
 # never reverted when .madeira-patches is present.
 if [ -f "$F/.madeira-patches" ]; then
     patches=()
     for p in "${all_patches[@]}"; do
         base="$(basename "$p")"
-        if [[ "$base" > "0121-zzzz" ]]; then
+        if [[ "$base" > "0124-zzzz" ]]; then
             patches+=("$p")
         fi
     done

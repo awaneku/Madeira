@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify FEX deadlock + cross-page SMC + SIMD fast-path (baked in FEX pin) and overlay 0122."""
+"""Verify FEX deadlock + cross-page SMC + SIMD fast-path (baked in FEX pin) and overlay 0125."""
 from pathlib import Path
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 FEX_PATCHES = ROOT / "build" / "fex-patches"
-P_OVERLAY = FEX_PATCHES / "0122-ios-perf-untrap-coalesce-readfile-and-l1miss.patch"
+P_OVERLAY = FEX_PATCHES / "0125-ios-perf-untrap-coalesce-readfile-and-l1miss.patch"
 APPLY_SH = FEX_PATCHES / "apply.sh"
 README = FEX_PATCHES / "README.md"
 
@@ -51,4 +51,4 @@ finally:
     subprocess.run(["bash", str(APPLY_SH), "--revert"], check=True)
 
 assert not subprocess.check_output(["git", "-C", str(fex), "status", "--short"], text=True).strip()
-print("PASS: FEX pinned freeze fixes + overlay 0122 verified and cleanly reverted.")
+print("PASS: FEX pinned freeze fixes + overlay 0125 verified and cleanly reverted.")

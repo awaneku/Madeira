@@ -142,7 +142,7 @@ jobs:
           retention-days: 1
 
   fex:
-    needs: plan
+    needs: [plan, llvm]
     if: needs.plan.outputs.reuse != 'true'
     runs-on: macos-26-intel
     env:
@@ -182,7 +182,7 @@ jobs:
           retention-days: 1
 
   i386:
-    needs: plan
+    needs: [plan, llvm]
     if: needs.plan.outputs.reuse != 'true'
     runs-on: macos-26-intel
     env:
@@ -242,15 +242,15 @@ jobs:
           retention-days: 1
 
   runtime:
-    needs: [plan, llvm]
+    needs: [plan, llvm, fex, i386]
     if: needs.plan.outputs.reuse != 'true'
     runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix:
-        component: [dock, windows, moltenvk, zink, mesa-d3d12, vulkan-pe, kosmickrisp]
+        group: [windows, extra]
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
@@ -259,28 +259,73 @@ jobs:
       - uses: actions/checkout@v4
       - id: sdk
         run: bash tools/build/ci-input-key.sh
-      - id: key
-        run: python3 tools/build/runtime-components.py key '${{ matrix.component }}' >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        with:
-          key: ${{ steps.key.outputs.key }}
-          path: .runtime-cache/${{ matrix.component }}
-      - if: contains(fromJSON('["dock","windows","mesa-d3d12","vulkan-pe"]'), matrix.component)
+      - id: keys
+        run: |
+          if [ "${{ matrix.group }}" = "windows" ]; then
+            python3 tools/build/runtime-components.py key windows | sed 's/^key=/windows=/' >> "$GITHUB_OUTPUT"
+          else
+            for c in dock moltenvk zink mesa-d3d12 vulkan-pe kosmickrisp; do
+              out_name="${c//-/_}"
+              python3 tools/build/runtime-components.py key "$c" | sed "s/^key=/${out_name}=/" >> "$GITHUB_OUTPUT"
+            done
+          fi
+      - if: matrix.group == 'windows'
         uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.windows }}
+          path: .runtime-cache/windows
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.dock }}
+          path: .runtime-cache/dock
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.moltenvk }}
+          path: .runtime-cache/moltenvk
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.zink }}
+          path: .runtime-cache/zink
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.mesa_d3d12 }}
+          path: .runtime-cache/mesa-d3d12
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.vulkan_pe }}
+          path: .runtime-cache/vulkan-pe
+      - if: matrix.group == 'extra'
+        uses: actions/cache@v4
+        with:
+          key: ${{ steps.keys.outputs.kosmickrisp }}
+          path: .runtime-cache/kosmickrisp
+      - uses: actions/cache@v4
         with:
           key: mingw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build/setup-llvm-mingw.sh') }}
           path: toolchains/llvm-mingw-*
-      - if: matrix.component == 'windows'
+      - if: matrix.group == 'windows'
         uses: actions/download-artifact@v4
         with:
           name: native-llvm-${{ needs.plan.outputs.sdk }}
           path: toolchains
-      - name: Build or verify runtime component
-        run: nice -n 10 python3 tools/build/runtime-components.py build '${{ matrix.component }}'
-      # Each completed component survives a failure in another component or app.
+      - name: Build or verify runtime components
+        run: |
+          if [ "${{ matrix.group }}" = "windows" ]; then
+            nice -n 10 python3 tools/build/runtime-components.py build windows
+          else
+            for c in dock moltenvk zink mesa-d3d12 vulkan-pe kosmickrisp; do
+              nice -n 10 python3 tools/build/runtime-components.py build "$c"
+            done
+          fi
+      # Each completed group survives a failure in the other group or app.
       - uses: actions/upload-artifact@v4
         with:
-          name: runtime-${{ matrix.component }}
+          name: runtime-${{ matrix.group }}
           path: .runtime-cache
           include-hidden-files: true
           if-no-files-found: error

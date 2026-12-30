@@ -34,8 +34,8 @@ for label, rel, submod in (
 
 subprocess.run(["bash", "-n", str(ROOT / "build/dock-patches/apply.sh")], check=True)
 
-# 2. DXMT overlays 0114 & 0115 (LF-only, key markers present).
-p114_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0114-ios-local-keyed-mutex-and-encode-fastpaths.patch")
+# 2. DXMT overlays 0115 & 0116 (LF-only, key markers present).
+p115_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0115-ios-local-keyed-mutex-and-encode-fastpaths.patch")
 for needle in (
     "KeyedMutex::createLocal",
     "cached_signaled_event_seq_",
@@ -46,14 +46,14 @@ for needle in (
     "MTL_SHADER_VALIDATION",
     "#ifdef DXMT_DEBUG",
 ):
-    assert needle in p114_dxmt, f"dxmt patch 0114 missing {needle!r}"
-
-p115_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0115-ios-task-scheduler-qos-and-cap.patch")
-for needle in ("DXMT_TASK_THREADS", "DXMT_TASKS_TIME_CRITICAL", "THREAD_PRIORITY_BELOW_NORMAL"):
     assert needle in p115_dxmt, f"dxmt patch 0115 missing {needle!r}"
 
-# 3. FEX overlays 0122 & 0123 (LF-only, key markers present).
-p122_fex = check_lf_only(ROOT / "build/fex-patches/0122-ios-perf-untrap-coalesce-readfile-and-l1miss.patch")
+p116_dxmt = check_lf_only(ROOT / "build/dxmt-patches/0116-ios-task-scheduler-qos-and-cap.patch")
+for needle in ("DXMT_TASK_THREADS", "DXMT_TASKS_TIME_CRITICAL", "THREAD_PRIORITY_BELOW_NORMAL"):
+    assert needle in p116_dxmt, f"dxmt patch 0116 missing {needle!r}"
+
+# 3. FEX overlays 0125 & 0126 (LF-only, key markers present).
+p125_fex = check_lf_only(ROOT / "build/fex-patches/0125-ios-perf-untrap-coalesce-readfile-and-l1miss.patch")
 for needle in (
     "SubPages",
     "Prots[SubPages]",
@@ -63,11 +63,11 @@ for needle in (
     "IosL1Misses.fetch_add(256",
     "SeenHostPages[8]",
 ):
-    assert needle in p122_fex, f"fex patch 0122 missing {needle!r}"
+    assert needle in p125_fex, f"fex patch 0125 missing {needle!r}"
 
-p123_fex = check_lf_only(ROOT / "build/fex-patches/0123-ios-sweep-gate-qos.patch")
+p126_fex = check_lf_only(ROOT / "build/fex-patches/0126-ios-sweep-gate-qos.patch")
 for needle in ("NtQueryInformationThread", "NtSetInformationThread", "Boosted"):
-    assert needle in p123_fex, f"fex patch 0123 missing {needle!r}"
+    assert needle in p126_fex, f"fex patch 0126 missing {needle!r}"
 
 # 4. Apple Silicon CPU tuning flags in FEX and native runtime build scripts.
 assert "-DTUNE_CPU=apple-a12" in (ROOT / "build/fex-arm64ec/build.sh").read_text(encoding="utf-8")
@@ -187,4 +187,4 @@ assert 'model.overlayFields.contains("RAM")' in lib
 assert "now.reserveCapacity(Int(count))" in lib
 assert 'UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery")' in lib
 
-print("PASS: stack-safe apply.sh, DXMT 0114+0115, FEX 0122+0123, apple-a12 tuning, ntdll/wineserver/audio, AVC NEON, madeira-d3d12, and app optimizations verified.")
+print("PASS: stack-safe apply.sh, DXMT 0115+0116, FEX 0125+0126, apple-a12 tuning, ntdll/wineserver/audio, AVC NEON, madeira-d3d12, and app optimizations verified.")
