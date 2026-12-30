@@ -361,6 +361,10 @@ fi
 # ml-er1: a failed file must stop the build, not ship without its object.
 if [ $FAILED -gt 0 ]; then
     echo ""
+    for f in $FAILED_FILES; do
+        echo "=== $f.err ===" >&2
+        cat "$OBJ_DIR/$f.err" >&2
+    done
     echo "(not linking — errors in $OBJ_DIR/<name>.err)"
     exit 1
 fi

@@ -3231,7 +3231,7 @@ void winios_window_lineage(HWND hwnd, HWND root, int depth) {
 
 #import <objc/message.h>
 
-id madeira_register_external_scene_accessory(UIViewController *vc, UISceneConfiguration *cfg) {
+id _Nullable madeira_register_external_scene_accessory(UIViewController * _Nullable vc, UISceneConfiguration * _Nullable cfg) {
     if (!vc || !cfg) return nil;
     Class cls = NSClassFromString(@"UISceneAccessory");
     SEL makeSel = NSSelectorFromString(@"externalNonInteractiveWithSceneConfiguration:");

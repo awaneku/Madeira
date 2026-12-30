@@ -305,8 +305,6 @@ struct wma_candidate
 
 static const GUID madeira_MFMediaType_Audio =
     { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
-static const GUID madeira_MFMediaType_Video =
-    { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 
 /* {0000XXXX-0000-0010-8000-00AA00389B71}: the MEDIASUBTYPE / KSDATAFORMAT
  * family whose Data1 IS the wave format tag.  Used to read the real tag out of
@@ -1716,13 +1714,6 @@ struct pcm_resamp_transform
     BOOL have_pts;
     BOOL discontinuity;
 };
-
-static const MFVIDEOFORMAT *video_format( const struct wg_media_type *type )
-{
-    if (!IsEqualGUID( &type->major, &madeira_MFMediaType_Video )) return NULL;
-    if (!type->u.video || type->format_size < sizeof(MFVIDEOFORMAT)) return NULL;
-    return type->u.video;
-}
 
 static enum vproc_pix vproc_pix_from_guid( const GUID *guid )
 {

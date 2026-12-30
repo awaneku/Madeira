@@ -217,7 +217,7 @@ enum ExternalDisplay {
         }
         let cfg = UISceneConfiguration(name: "External Display", sessionRole: .windowExternalDisplayNonInteractive)
         cfg.delegateClass = ExternalDisplaySceneDelegate.self
-        registration = madeira_register_external_scene_accessory(vc, cfg) as AnyObject?
+        registration = madeira_register_external_scene_accessory(vc, cfg) as? AnyObject
         LogStore.shared.log("[display] TV accessory registered (iOS 27)")
     }
 
